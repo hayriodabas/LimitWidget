@@ -134,42 +134,23 @@ final class UsageAlertNotifier {
         self.defaults = defaults
     }
 
+    /// Eşik her dönem (5 saat, haftalık, model/grup) için ayrı denetlenir; plan `UsageAlertPlanner`'dadır.
     func evaluate(_ subscriptions: [AISubscription], threshold: Int, isEnabled: Bool) {
-        var notified = Set(defaults.stringArray(forKey: storageKey) ?? [])
-        var validKeys = Set<String>()
-
-        for item in subscriptions where item.isEnabled {
-            let key = alertKey(for: item)
-            if item.usagePercentage >= threshold {
-                validKeys.insert(key)
-                if isEnabled && !notified.contains(key) {
-                    post(for: item)
-                    notified.insert(key)
-                }
-            }
+        let notified = Set(defaults.stringArray(forKey: storageKey) ?? [])
+        let plan = UsageAlertPlanner.plan(subscriptions, threshold: threshold, notified: notified, isEnabled: isEnabled)
+        for alert in plan.alerts {
+            post(alert)
         }
-
         // Kullanım eşiğin altına düştüğünde (yeni dönem) anahtarı unut; böylece bir sonraki dönemde yeniden bildirilir.
-        notified = notified.intersection(validKeys)
-        defaults.set(Array(notified), forKey: storageKey)
+        defaults.set(Array(plan.keep), forKey: storageKey)
     }
 
-    private func alertKey(for item: AISubscription) -> String {
-        let resetStamp = item.resetsAt.map { String(Int($0.timeIntervalSince1970 / 3600)) } ?? "na"
-        return "\(item.id.uuidString)|\(item.windowType.rawValue)|\(resetStamp)"
-    }
-
-    private func post(for item: AISubscription) {
+    private func post(_ alert: UsageAlertPlanner.Alert) {
         let content = UNMutableNotificationContent()
-        content.title = "\(item.providerName) kotası \(item.percentText) dolu"
-        let resetPart = item.resetSentence().map { " \($0)." } ?? ""
-        content.body = "\(item.quotaKindLabel)nız sınıra yaklaştı.\(resetPart)"
+        content.title = alert.title
+        content.body = alert.body
         content.sound = .default
-        let request = UNNotificationRequest(
-            identifier: "usage-\(item.id.uuidString)",
-            content: content,
-            trigger: nil
-        )
+        let request = UNNotificationRequest(identifier: alert.identifier, content: content, trigger: nil)
         UNUserNotificationCenter.current().add(request)
     }
 }

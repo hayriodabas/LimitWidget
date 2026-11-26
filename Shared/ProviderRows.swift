@@ -27,7 +27,7 @@ struct ProviderSummaryRow: View {
                 UsageBar(ratio: subscription.usageRatio, height: 5)
 
                 HStack(spacing: 6) {
-                    Text(subscription.metricsSummary ?? subscription.secondaryLine)
+                    Text(subscription.rowDetailLine(relativeTo: now))
                         .lineLimit(1)
                         .truncationMode(.tail)
 

@@ -10,10 +10,13 @@ macOS için menü çubuğunda yaşayan yapay zekâ kota izleyicisi. **Claude Cod
 - **Masaüstü widget'ı:** Küçük ve orta boyda Pil widget'ı düzeninde halkalar, büyük boyda satır listesi. Masaüstü tek renkli moddayken de okunur.
 - **Ayarlar:** Tema (Sistem / Açık / Koyu), menü çubuğu gösterimi, yenileme sıklığı, kota eşiği bildirimi, oturum açılışında başlatma, varsayılan sağlayıcılara dönüş.
 - **Canlı kota okuyucular (`LocalUsageCollector`):**
-  - **Claude Code:** `claude` CLI kullanım sorgusu (yedek: `plan-usage-history.json` ve proje günlükleri).
-  - **Antigravity:** Yerel OmniRoute OAuth oturumu ve Cloud Code kota uç noktaları.
-  - **Codex:** `codex app-server` `account/rateLimits/read` (yedek: `state_5.sqlite`).
+  - **Claude Code:** `claude` CLI `get_usage` sorgusu (5 saat, haftalık ve model kotası). Otomatik turlarda en fazla ~2 dakikada bir çalışır; elle yenileme her zaman sorgular. Yedek: `plan-usage-history.json`, yalnız son canlı okumadan yeni ve haftalık pencere sıfırlamasından sonra alınmışsa.
+  - **Antigravity:** Yerel OmniRoute OAuth oturumu ve Cloud Code `retrieveUserQuota` model kovaları (Antigravity uygulamasının model listesinde gösterdiği kalan oranla aynı). Gemini ve Claude/GPT grupları ayrı gösterilir; ana değer en dolu gruptur.
+  - **Codex:** `codex app-server` `account/rateLimits/read`; pencereler sıraya göre değil süreye göre eşlenir (300 dk → 5 saat, 10080 dk → haftalık). Yedek: en yeni rollout satırı, yalnız son canlı okumadan yeniyse.
   - **OpenCode:** `~/.local/share/opencode/auth.json` ve `opencode.ai/zen/go/v1/usage`.
+  - Canlı sorgu başarısızsa bir kez yeniden denenir; yine olmazsa son başarılı canlı değer korunur ve satırda "Güncellenemedi · 12 dk önce okundu" yazar. Hiç okunamayan kota "—" ve "Okunamadı" olarak görünür.
+  - Özet kartı, menü çubuğu, "en yüksek" değeri, filtre/sıralama ve bildirimler her sağlayıcının tüm okunan dönemlerini (5 saat, haftalık, aylık, model ve model grubu) sayar; satırdaki büyük rakam seçilen ana dönem olarak kalır.
+  - Tanılama: `log show --last 1h --info --predicate 'subsystem == "com.hayriodabas.LimitWidget"'` her sorgunun sonucunu ve süresini gösterir (gizli veri yazılmaz). Başarısızlığı denemek için: `defaults write com.hayriodabas.LimitWidget LimitWidgetDebugFailLiveProbes "claude_code,codex,antigravity"` (geri almak için `defaults delete com.hayriodabas.LimitWidget LimitWidgetDebugFailLiveProbes`).
 
 ## Logolar
 

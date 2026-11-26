@@ -203,10 +203,10 @@ private struct LargeListLayout: View {
                 Text("LimitWidget")
                     .font(.system(size: 13, weight: .semibold))
                 Spacer()
-                if let peak = entry.subscriptions.max(by: { $0.usageRatio < $1.usageRatio }) {
-                    Text("En yüksek \(peak.percentText)")
+                if let peak = UsageOverview.peak(in: entry.subscriptions, now: entry.date) {
+                    Text("En yüksek \(AISubscription.percentText(peak.period.percentage))")
                         .numericStyle(size: 11.5, weight: .medium)
-                        .foregroundStyle(UsageTone.color(for: peak.severity))
+                        .foregroundStyle(UsageTone.color(for: peak.period.severity))
                 }
             }
             .padding(.bottom, 12)

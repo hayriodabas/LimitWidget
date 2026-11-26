@@ -218,9 +218,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate, NSApplicationDeleg
             button.attributedTitle = NSAttributedString(string: "")
         }
 
-        let summaryLines = store.activeSubscriptions.map { item in
-            "\(item.providerName): \(item.percentText)"
-        }
+        let summaryLines = store.activeSubscriptions.map { $0.tooltipLine() }
         button.toolTip = summaryLines.isEmpty ? "LimitWidget" : summaryLines.joined(separator: "\n")
     }
 

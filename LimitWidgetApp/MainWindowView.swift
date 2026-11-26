@@ -28,10 +28,12 @@ struct MainWindowView: View {
     private var visibleSubscriptions: [AISubscription] {
         var items = store.orderedSubscriptions
         if showsOnlyAttention {
-            items = items.filter { $0.usageRatio >= 0.70 }
+            let now = Date()
+            items = items.filter { $0.peakRatio(now: now) >= 0.70 }
         }
         if sortMode == .usage {
-            items.sort { $0.usageRatio > $1.usageRatio }
+            let now = Date()
+            items.sort { $0.peakRatio(now: now) > $1.peakRatio(now: now) }
         }
         return items
     }
@@ -258,13 +260,13 @@ private struct OverviewCard: View {
     private static let turkish = Locale(identifier: "tr_TR")
 
     var body: some View {
-        let peak = store.peakSubscription
-        let ratio = peak?.usageRatio ?? 0
+        let peak = UsageOverview.peak(in: store.activeSubscriptions, now: now)
+        let ratio = peak?.period.ratio ?? 0
 
         HStack(alignment: .center, spacing: 24) {
             UsageRing(ratio: ratio, lineWidth: 10) {
                 VStack(spacing: 0) {
-                    Text(AISubscription.percentText(peak?.usagePercentage ?? 0))
+                    Text(AISubscription.percentText(peak?.period.percentage ?? 0))
                         .numericStyle(size: 26)
                         .contentTransition(.numericText())
                     Text("en yüksek")
@@ -301,40 +303,16 @@ private struct OverviewCard: View {
     }
 
     private var headline: String {
-        let active = store.activeSubscriptions
-        guard !active.isEmpty else { return "Takip edilen sağlayıcı yok" }
-        let critical = active.filter { $0.severity == .critical }
-        let warning = active.filter { $0.severity == .warning }
-        if critical.count == 1, let item = critical.first {
-            return "\(item.providerName) kotası dolmak üzere"
-        }
-        if critical.count > 1 {
-            return "\(critical.count) sağlayıcının kotası dolmak üzere"
-        }
-        if warning.count == 1, let item = warning.first {
-            return "\(item.providerName) sınırına yaklaşıyor"
-        }
-        if warning.count > 1 {
-            return "\(warning.count) sağlayıcı sınıra yaklaşıyor"
-        }
-        return "Tüm kotalar rahat"
+        UsageOverview.headline(for: store.activeSubscriptions, now: now)
     }
 
-    private func detail(peak: AISubscription?) -> String {
-        guard let peak else {
-            return "Araç çubuğundaki + düğmesiyle bir sağlayıcı ekleyin."
-        }
-        let window = peak.windowType.displayName.lowercased(with: Self.turkish)
-        var sentence = "En yüksek kullanım \(peak.providerName) \(window) kotasında."
-        if let phrase = peak.resetPhrase(relativeTo: now), phrase != "şimdi" {
-            sentence += " \(phrase) sonra yenilenir."
-        }
-        return sentence
+    private func detail(peak: (subscription: AISubscription, period: QuotaPeriod)?) -> String {
+        UsageOverview.detail(peak: peak, now: now)
     }
 
     private var nextResetText: String {
-        guard let next = store.nextResettingSubscription(now: now),
-              let phrase = next.resetPhrase(relativeTo: now) else {
+        guard let next = UsageOverview.nextReset(in: store.activeSubscriptions, now: now),
+              let phrase = AISubscription.durationPhrase(until: next, now: now) else {
             return "—"
         }
         return phrase

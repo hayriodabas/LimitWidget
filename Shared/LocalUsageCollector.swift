@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import OSLog
 import SQLite3
 
 /// Claude Code, Antigravity, Codex ve OpenCode aboneliklerinin canlı kota ve yerel kullanım verilerini okur.
@@ -31,14 +32,15 @@ struct LocalUsageCollector: Sendable {
     }
 
     /// Tüm yerel otomatik abonelikleri günceller; manuel ve API kayıtlarına dokunmaz.
-    func refresh(_ subscriptions: [AISubscription], now: Date = Date()) -> [AISubscription] {
+    /// `force` false ise (otomatik tur) ağır CLI sorguları sağlayıcı başına en kısa aralıkla sınırlanır.
+    func refresh(_ subscriptions: [AISubscription], now: Date = Date(), force: Bool = true) -> [AISubscription] {
         let localAutoCount = subscriptions.reduce(0) { $0 + ($1.dataSource == .localAuto ? 1 : 0) }
         guard allowLiveProbes, localAutoCount > 1 else {
             return subscriptions.map { subscription in
                 guard subscription.dataSource == .localAuto else {
                     return subscription
                 }
-                return collectUsage(for: subscription, now: now)
+                return collectUsage(for: subscription, now: now, force: force)
             }
         }
 
@@ -46,25 +48,25 @@ struct LocalUsageCollector: Sendable {
         DispatchQueue.concurrentPerform(iterations: subscriptions.count) { index in
             let item = subscriptions[index]
             guard item.dataSource == .localAuto else { return }
-            let updated = collectUsage(for: item, now: now)
+            let updated = collectUsage(for: item, now: now, force: force)
             box.set(updated, at: index)
         }
         return box.snapshot()
     }
 
     /// Tek bir abonelik için uygun kota/kullanım okuyucusunu çalıştırır.
-    func collectUsage(for subscription: AISubscription, now: Date = Date()) -> AISubscription {
+    func collectUsage(for subscription: AISubscription, now: Date = Date(), force: Bool = true) -> AISubscription {
         let effectiveKey = subscription.providerKey == LocalProviderKey.custom.rawValue
             ? AISubscription.inferProviderKey(from: subscription.providerName)
             : subscription.providerKey
 
         switch effectiveKey {
         case LocalProviderKey.claudeCode.rawValue:
-            return collectClaudeUsage(subscription, now: now)
+            return collectClaudeUsage(subscription, now: now, force: force)
         case LocalProviderKey.antigravity.rawValue:
-            return collectAntigravityUsage(subscription, now: now)
+            return collectAntigravityUsage(subscription, now: now, force: force)
         case LocalProviderKey.codex.rawValue:
-            return collectCodexUsage(subscription, now: now)
+            return collectCodexUsage(subscription, now: now, force: force)
         case LocalProviderKey.opencode.rawValue:
             return collectOpenCodeUsage(subscription, now: now)
         default:
@@ -72,30 +74,287 @@ struct LocalUsageCollector: Sendable {
         }
     }
 
-    // MARK: - Claude Code
+    // MARK: - Live probe core
 
-    private func collectClaudeUsage(_ subscription: AISubscription, now: Date) -> AISubscription {
-        if allowLiveProbes,
-           let liveData = fetchClaudeLiveControlResponse(),
-           let liveUpdated = applyClaudeControlResponseData(liveData, to: subscription, now: now) {
-            return liveUpdated
-        }
+    /// Tek bir canlı sorgu denemesinin sonucu; başarısızlık nedeni gizli veri içermez.
+    struct ProbeAttempt: Sendable {
+        let data: Data?
+        let failure: String?
 
-        let planHistoryURL = homeDirectoryURL
-            .appendingPathComponent("Library/Application Support/Claude/plan-usage-history.json")
-        if let historyData = try? Data(contentsOf: planHistoryURL),
-           let cachedUpdated = applyClaudePlanHistoryData(historyData, to: subscription, now: now) {
-            return cachedUpdated
-        }
-
-        return collectClaudeLocalTranscriptFallback(subscription, now: now)
+        static func success(_ data: Data) -> ProbeAttempt { ProbeAttempt(data: data, failure: nil) }
+        static func failed(_ reason: String) -> ProbeAttempt { ProbeAttempt(data: nil, failure: reason) }
     }
 
+    /// Yerel yedek kaynaktan üretilmiş, ölçüm zamanı bilinen aday değer.
+    struct FallbackCandidate: Sendable {
+        let snapshot: LiveQuotaSnapshot
+        let sampledAt: Date?
+    }
+
+    /// Otomatik turlarda aynı sağlayıcının canlı sorgusu en az bu kadar aralıkla yapılır.
+    /// Elle yenileme (`force`) bu sınırı aşar.
+    static func minimumLiveProbeInterval(for providerKey: String) -> TimeInterval {
+        switch providerKey {
+        case LocalProviderKey.claudeCode.rawValue:
+            // Her sorgu ~200 MB'lık `claude` sürecini açar; kota yüzdesi dakikalar içinde az değişir.
+            return 110
+        default:
+            return 0
+        }
+    }
+
+    /// Yedek örnek, pencere sıfırlaması bilinmiyorsa en fazla bu kadar eski olabilir.
+    static let unverifiedFallbackMaxAge: TimeInterval = 30 * 60
+
+    /// Canlı sorguyu (gerekirse bir kez yeniden deneyerek) çalıştırır; başarısızsa son iyi değeri korur,
+    /// yalnız son canlı okumadan daha yeni ve geçerli bir yerel yedeği kabul eder.
+    func collectWithLiveSnapshot(
+        _ subscription: AISubscription,
+        providerKey: String,
+        now: Date,
+        force: Bool,
+        probe: () -> ProbeAttempt,
+        parse: (Data, Date) -> LiveQuotaSnapshot?,
+        fallback: (AISubscription, Date) -> FallbackCandidate?,
+        legacyFallback: ((AISubscription, Date) -> AISubscription)? = nil
+    ) -> AISubscription {
+        if allowLiveProbes {
+            if !force,
+               subscription.readStatus == .live,
+               let lastLive = subscription.lastLiveReadAt,
+               let snapshot = subscription.liveSnapshot,
+               now.timeIntervalSince(lastLive) >= 0,
+               now.timeIntervalSince(lastLive) < Self.minimumLiveProbeInterval(for: providerKey) {
+                return Self.render(snapshot, onto: subscription, now: now, status: .live, measuredAt: lastLive)
+            }
+
+            var reasons: [String] = []
+            for attemptIndex in 0..<2 {
+                if attemptIndex > 0 {
+                    Thread.sleep(forTimeInterval: 1.5)
+                }
+                let started = Date()
+                let attempt = probeHook(providerKey) ?? probe()
+                let elapsed = Date().timeIntervalSince(started)
+                if let data = attempt.data {
+                    if let snapshot = parse(data, now) {
+                        ProbeLog.success(providerKey, attempt: attemptIndex + 1, seconds: elapsed)
+                        var updated = Self.render(snapshot, onto: subscription, now: now, status: .live, measuredAt: now)
+                        updated.lastLiveReadAt = now
+                        updated.liveSnapshot = snapshot
+                        return updated
+                    }
+                    reasons.append("yanıt ayrıştırılamadı")
+                } else {
+                    reasons.append(attempt.failure ?? "bilinmeyen hata")
+                }
+                ProbeLog.failure(providerKey, attempt: attemptIndex + 1, seconds: elapsed, reason: reasons.last ?? "")
+            }
+        }
+
+        if let candidate = fallback(subscription, now),
+           Self.isFallbackAcceptable(candidate, for: subscription, now: now) {
+            ProbeLog.fallback(providerKey, kind: "yerel yedek kabul edildi")
+            return Self.render(
+                candidate.snapshot,
+                onto: subscription,
+                now: now,
+                status: .cached,
+                measuredAt: candidate.sampledAt ?? now
+            )
+        }
+
+        if let snapshot = subscription.liveSnapshot, let lastLive = subscription.lastLiveReadAt {
+            ProbeLog.fallback(providerKey, kind: "son canlı değer korundu")
+            return Self.render(snapshot, onto: subscription, now: now, status: .stale, measuredAt: lastLive)
+        }
+
+        if subscription.unitLabel != "%", let legacyFallback {
+            return legacyFallback(subscription, now)
+        }
+
+        ProbeLog.fallback(providerKey, kind: "okunamadı")
+        var unavailable = subscription
+        unavailable.usedAmount = 0
+        unavailable.totalLimit = 100
+        unavailable.unitLabel = "%"
+        unavailable.resetsAt = nil
+        unavailable.resetDescription = "Okunamadı"
+        unavailable.readStatus = .unavailable
+        unavailable.valueMeasuredAt = nil
+        unavailable.displayedReadings = nil
+        unavailable.lastUpdated = now
+        return unavailable
+    }
+
+    /// Yedek yalnız son canlı okumadan daha yeniyse ve bilinen pencere sıfırlamasından sonra alındıysa kabul edilir.
+    static func isFallbackAcceptable(_ candidate: FallbackCandidate, for subscription: AISubscription, now: Date) -> Bool {
+        let lastLive = subscription.lastLiveReadAt
+        guard let sampledAt = candidate.sampledAt else {
+            // Zamanı bilinmeyen örnek, canlı okuma hiç yoksa ve okumalar kendi sıfırlanma zamanını taşıyorsa kabul edilir.
+            return lastLive == nil && candidate.snapshot.readings.contains { $0.resetsAt != nil }
+        }
+        guard sampledAt <= now.addingTimeInterval(60) else { return false }
+        if let lastLive, sampledAt <= lastLive {
+            return false
+        }
+
+        let selfDescribing = candidate.snapshot.readings.contains { $0.resetsAt != nil }
+        if selfDescribing {
+            return true
+        }
+
+        // Okumalar sıfırlanma zamanı taşımıyorsa (Claude plan geçmişi) pencere başlangıcı son canlı okumadan çıkarılır.
+        guard let liveSnapshot = subscription.liveSnapshot else {
+            return now.timeIntervalSince(sampledAt) <= unverifiedFallbackMaxAge
+        }
+        let windowed = candidate.snapshot.readings.filter { $0.window != nil }
+        let relevant = windowed.filter { $0.window == subscription.windowType }
+        for reading in (relevant.isEmpty ? windowed : relevant) {
+            guard let window = reading.window else { continue }
+            guard let liveReading = liveSnapshot.readings.first(where: { $0.window == window }),
+                  let knownReset = liveReading.resetsAt else {
+                if now.timeIntervalSince(sampledAt) > unverifiedFallbackMaxAge { return false }
+                continue
+            }
+            let windowStart: Date
+            if knownReset <= now {
+                // Bilinen pencere bitti; yeni pencere en erken o sıfırlamada başladı.
+                windowStart = knownReset
+            } else {
+                windowStart = knownReset.addingTimeInterval(-window.windowSeconds)
+            }
+            if sampledAt < windowStart {
+                return false
+            }
+        }
+        return true
+    }
+
+    /// Anlık görüntüyü aboneliğin seçili dönemine göre ana değer, alt başlık ve sıfırlanmaya çevirir.
+    /// Sıfırlanma zamanı geçmiş pencerelerin yüzdesi 0 kabul edilir (o pencere yenilendi).
+    static func render(
+        _ snapshot: LiveQuotaSnapshot,
+        onto subscription: AISubscription,
+        now: Date,
+        status: UsageReadStatus,
+        measuredAt: Date
+    ) -> AISubscription {
+        let effective = snapshot.readings.map { reading -> QuotaReading in
+            var copy = reading
+            if let reset = reading.resetsAt, reset <= now {
+                copy.usedPercent = 0
+                copy.resetsAt = nil
+            }
+            return copy
+        }
+
+        let primaryIndex: Int?
+        switch snapshot.primaryRule {
+        case .matchWindow:
+            primaryIndex = effective.firstIndex { $0.window == subscription.windowType }
+                ?? effective.firstIndex { $0.window == .weekly }
+                ?? (effective.isEmpty ? nil : 0)
+        case .maximum:
+            primaryIndex = effective.indices.reduce(nil as Int?) { best, index in
+                guard let best else { return index }
+                return effective[index].usedPercent > effective[best].usedPercent ? index : best
+            }
+        }
+        let primary = primaryIndex.map { effective[$0] }
+
+        var updated = subscription
+        updated.usedAmount = roundTwo(primary?.usedPercent ?? 0)
+        updated.displayWindow = primary?.window
+        // Dönem başına değer ve yenilenme: "en dolu dönem" hesabı alt başlığı değil bunu kullanır.
+        updated.displayedReadings = effective.enumerated().map { index, reading in
+            var copy = reading
+            copy.isPrimary = index == primaryIndex
+            return copy
+        }
+        updated.totalLimit = 100
+        updated.unitLabel = "%"
+        updated.resetsAt = primary?.resetsAt
+        if updated.resetsAt == nil {
+            let window = snapshot.primaryRule == .matchWindow ? (primary?.window ?? subscription.windowType) : subscription.windowType
+            updated.resetDescription = snapshot.primaryRule == .maximum ? "Antigravity kotası" : idleWindowText(window)
+        } else {
+            updated.resetDescription = nil
+        }
+
+        let parts = effective.map { "\($0.label): %\(Int($0.usedPercent.rounded()))" }
+        let noteSuffix = snapshot.note.map { " (\($0))" } ?? ""
+        updated.subtitle = parts.joined(separator: " • ") + noteSuffix
+        updated.readStatus = status
+        updated.valueMeasuredAt = measuredAt
+        updated.lastUpdated = now
+        return updated
+    }
+
+    /// Alt ölçüm etiketindeki kısa pencere adı.
+    static func readingWindowSuffix(_ window: SubscriptionWindowType) -> String {
+        switch window {
+        case .fiveHour: return "5 saat"
+        case .daily: return "günlük"
+        case .weekly: return "haftalık"
+        case .monthly: return "aylık"
+        case .creditBalance: return "kredi"
+        }
+    }
+
+    private static func idleWindowText(_ window: SubscriptionWindowType) -> String {
+        switch window {
+        case .fiveHour: return "5 saatlik pencere"
+        case .weekly: return "Haftalık pencere"
+        case .daily: return "Günlük pencere"
+        case .monthly: return "Aylık pencere"
+        case .creditBalance: return "Kredi bakiyesi"
+        }
+    }
+
+    private static func roundTwo(_ value: Double) -> Double {
+        (value * 100.0).rounded() / 100.0
+    }
+
+    /// Test ve tanılama kancası: `LimitWidgetDebugFailLiveProbes` varsayılanı sağlayıcı anahtarlarını
+    /// (virgülle, ör. "claude_code,codex") içeriyorsa o sağlayıcının canlı sorgusu başarısız sayılır.
+    private func probeHook(_ providerKey: String) -> ProbeAttempt? {
+        guard let raw = UserDefaults.standard.string(forKey: "LimitWidgetDebugFailLiveProbes"),
+              raw.split(separator: ",").map({ $0.trimmingCharacters(in: .whitespaces) }).contains(providerKey) else {
+            return nil
+        }
+        return .failed("test kancası")
+    }
+
+    // MARK: - Claude Code
+
+    private func collectClaudeUsage(_ subscription: AISubscription, now: Date, force: Bool) -> AISubscription {
+        collectWithLiveSnapshot(
+            subscription,
+            providerKey: LocalProviderKey.claudeCode.rawValue,
+            now: now,
+            force: force,
+            probe: fetchClaudeLiveControlResponse,
+            parse: { data, _ in parseClaudeControlResponse(data) },
+            fallback: { _, _ in claudePlanHistoryCandidate() },
+            legacyFallback: collectClaudeLocalTranscriptFallback
+        )
+    }
+
+    /// `claude` CLI `get_usage` yanıtını anlık görüntüye çevirir (yalnız canlı okumada kullanılır).
     func applyClaudeControlResponseData(
         _ data: Data,
         to subscription: AISubscription,
         now: Date
     ) -> AISubscription? {
+        guard let snapshot = parseClaudeControlResponse(data, readAt: now) else { return nil }
+        var updated = Self.render(snapshot, onto: subscription, now: now, status: .live, measuredAt: now)
+        updated.lastLiveReadAt = now
+        updated.liveSnapshot = snapshot
+        return updated
+    }
+
+    func parseClaudeControlResponse(_ data: Data, readAt: Date = Date()) -> LiveQuotaSnapshot? {
         guard let controlObj = firstMatchingJSONLine(in: data, matchingType: "control_response"),
               let outerResponse = controlObj["response"] as? [String: Any],
               (outerResponse["subtype"] as? String) == "success",
@@ -110,33 +369,40 @@ struct LocalUsageCollector: Sendable {
 
         let isoWithFractional = makeISOFormatter(fractionalSeconds: true)
         let isoBasic = makeISOFormatter(fractionalSeconds: false)
+        func date(_ raw: Any?) -> Date? {
+            (raw as? String).flatMap { parseISODate($0, fractional: isoWithFractional, basic: isoBasic) }
+        }
 
         let sevenDayDict = rateLimits["seven_day"] as? [String: Any]
         let fiveHourDict = rateLimits["five_hour"] as? [String: Any]
 
         var weeklyUtil = doubleValueIfPresent(sevenDayDict?["utilization"])
-        var weeklyReset = (sevenDayDict?["resets_at"] as? String).flatMap {
-            parseISODate($0, fractional: isoWithFractional, basic: isoBasic)
-        }
-
+        var weeklyReset = date(sevenDayDict?["resets_at"])
         var fiveHourUtil = doubleValueIfPresent(fiveHourDict?["utilization"])
-        var fiveHourReset = (fiveHourDict?["resets_at"] as? String).flatMap {
-            parseISODate($0, fractional: isoWithFractional, basic: isoBasic)
-        }
+        var fiveHourReset = date(fiveHourDict?["resets_at"])
+        var scoped: [QuotaReading] = []
 
         if let limits = rateLimits["limits"] as? [[String: Any]] {
             for item in limits {
-                let kind = item["kind"] as? String
-                if kind == "weekly_all" {
-                    if weeklyUtil == nil { weeklyUtil = doubleValueIfPresent(item["percent"]) }
-                    if weeklyReset == nil, let rawReset = item["resets_at"] as? String {
-                        weeklyReset = parseISODate(rawReset, fractional: isoWithFractional, basic: isoBasic)
+                let kind = (item["kind"] as? String)?.lowercased()
+                let percent = doubleValueIfPresent(item["percent"]) ?? doubleValueIfPresent(item["utilization"])
+                switch kind {
+                case "weekly_all":
+                    if weeklyUtil == nil { weeklyUtil = percent }
+                    if weeklyReset == nil { weeklyReset = date(item["resets_at"]) }
+                case "session", "five_hour":
+                    if fiveHourUtil == nil { fiveHourUtil = percent }
+                    if fiveHourReset == nil { fiveHourReset = date(item["resets_at"]) }
+                case "weekly_scoped":
+                    let name = ["display_name", "model_display_name", "scope_display_name", "label", "name", "model"]
+                        .lazy
+                        .compactMap { item[$0] as? String }
+                        .first { !$0.isEmpty }
+                    if let name, let percent {
+                        scoped.append(QuotaReading(label: name, usedPercent: percent, resetsAt: date(item["resets_at"]), window: nil))
                     }
-                } else if kind == "session" {
-                    if fiveHourUtil == nil { fiveHourUtil = doubleValueIfPresent(item["percent"]) }
-                    if fiveHourReset == nil, let rawReset = item["resets_at"] as? String {
-                        fiveHourReset = parseISODate(rawReset, fractional: isoWithFractional, basic: isoBasic)
-                    }
+                default:
+                    break
                 }
             }
         }
@@ -145,59 +411,52 @@ struct LocalUsageCollector: Sendable {
             return nil
         }
 
-        let resolvedFiveHour = fiveHourUtil ?? 0.0
-        let resolvedWeekly = weeklyUtil ?? 0.0
-
-        var modelSummary: String?
-        if let scopedModels = rateLimits["model_scoped"] as? [[String: Any]],
-           let firstScoped = scopedModels.first,
-           let modelName = firstScoped["display_name"] as? String,
-           let modelPercent = doubleValueIfPresent(firstScoped["utilization"]) {
-            modelSummary = "\(modelName): %\(Int(modelPercent.rounded()))"
+        if let scopedModels = rateLimits["model_scoped"] as? [[String: Any]] {
+            for model in scopedModels {
+                guard let name = model["display_name"] as? String,
+                      let percent = doubleValueIfPresent(model["utilization"]) ?? doubleValueIfPresent(model["percent"]) else {
+                    continue
+                }
+                let reading = QuotaReading(label: name, usedPercent: percent, resetsAt: date(model["resets_at"]), window: nil)
+                if let index = scoped.firstIndex(where: { $0.label == name }) {
+                    scoped[index] = reading
+                } else {
+                    scoped.append(reading)
+                }
+            }
         }
 
-        var subtitleParts = [
-            "5sa: %\(Int(resolvedFiveHour.rounded()))",
-            "Haftalık: %\(Int(resolvedWeekly.rounded()))"
+        // `five_hour` null: bu hesapta açık 5 saatlik oturum yok; Claude Code /usage ile aynı anlamda %0.
+        var readings = [
+            QuotaReading(label: "5sa", usedPercent: fiveHourUtil ?? 0, resetsAt: fiveHourReset, window: .fiveHour),
+            QuotaReading(label: "Haftalık", usedPercent: weeklyUtil ?? 0, resetsAt: weeklyReset, window: .weekly)
         ]
-        if let modelSummary {
-            subtitleParts.append(modelSummary)
+        // Alt başlık en fazla bir model satırı taşır (mevcut düzen).
+        if let firstScoped = scoped.first {
+            readings.append(firstScoped)
         }
-
-        var updated = subscription
-        if subscription.windowType == .fiveHour {
-            updated.usedAmount = roundTwoDecimals(resolvedFiveHour)
-            updated.resetsAt = fiveHourReset
-            updated.resetDescription = fiveHourReset == nil ? "5 saatlik pencere" : nil
-        } else {
-            updated.usedAmount = roundTwoDecimals(resolvedWeekly)
-            updated.resetsAt = weeklyReset
-            updated.resetDescription = weeklyReset == nil ? "Haftalık pencere" : nil
-        }
-        updated.totalLimit = 100
-        updated.unitLabel = "%"
-        updated.subtitle = subtitleParts.joined(separator: " • ")
-        updated.lastUpdated = now
-        return updated
+        return LiveQuotaSnapshot(readAt: readAt, readings: readings, note: nil, primaryRule: .matchWindow)
     }
 
+    /// Claude masaüstü uygulamasının `plan-usage-history.json` son örneği; sıfırlanma bilgisi taşımaz.
     func applyClaudePlanHistoryData(
         _ data: Data,
         to subscription: AISubscription,
         now: Date
     ) -> AISubscription? {
+        guard let candidate = parseClaudePlanHistory(data),
+              Self.isFallbackAcceptable(candidate, for: subscription, now: now) else {
+            return nil
+        }
+        return Self.render(candidate.snapshot, onto: subscription, now: now, status: .cached, measuredAt: candidate.sampledAt ?? now)
+    }
+
+    func parseClaudePlanHistory(_ data: Data) -> FallbackCandidate? {
         guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let samples = root["samples"] as? [[String: Any]],
               let latest = samples.last,
               let usageMap = latest["u"] as? [String: Any] else {
             return nil
-        }
-
-        if let tsMs = doubleValueIfPresent(latest["t"]) {
-            let sampleDate = Date(timeIntervalSince1970: tsMs / 1000.0)
-            if now.timeIntervalSince(sampleDate) > 7 * 24 * 3600 {
-                return nil
-            }
         }
 
         let weekly = doubleValueIfPresent(usageMap["sd"])
@@ -206,21 +465,28 @@ struct LocalUsageCollector: Sendable {
             return nil
         }
 
-        let resolvedFiveHour = fiveHour ?? 0.0
-        let resolvedWeekly = weekly ?? 0.0
-
-        var updated = subscription
-        updated.usedAmount = roundTwoDecimals(subscription.windowType == .fiveHour ? resolvedFiveHour : resolvedWeekly)
-        updated.totalLimit = 100
-        updated.unitLabel = "%"
-        updated.resetsAt = nil
-        updated.resetDescription = subscription.windowType == .fiveHour ? "5 saatlik pencere (Önbellek)" : "Haftalık pencere (Önbellek)"
-        updated.subtitle = "5sa: %\(Int(resolvedFiveHour.rounded())) • Haftalık: %\(Int(resolvedWeekly.rounded())) (Önbellek)"
-        updated.lastUpdated = now
-        return updated
+        let sampledAt = doubleValueIfPresent(latest["t"]).map { Date(timeIntervalSince1970: $0 / 1000.0) }
+        let snapshot = LiveQuotaSnapshot(
+            readAt: sampledAt ?? .distantPast,
+            readings: [
+                QuotaReading(label: "5sa", usedPercent: fiveHour ?? 0, resetsAt: nil, window: .fiveHour),
+                QuotaReading(label: "Haftalık", usedPercent: weekly ?? 0, resetsAt: nil, window: .weekly)
+            ],
+            note: "Önbellek",
+            primaryRule: .matchWindow
+        )
+        // Zamanı olmayan örnek doğrulanamaz; reddedilmesi için çok eski say.
+        return FallbackCandidate(snapshot: snapshot, sampledAt: sampledAt ?? .distantPast)
     }
 
-    private func fetchClaudeLiveControlResponse() -> Data? {
+    private func claudePlanHistoryCandidate() -> FallbackCandidate? {
+        let planHistoryURL = homeDirectoryURL
+            .appendingPathComponent("Library/Application Support/Claude/plan-usage-history.json")
+        guard let historyData = try? Data(contentsOf: planHistoryURL) else { return nil }
+        return parseClaudePlanHistory(historyData)
+    }
+
+    private func fetchClaudeLiveControlResponse() -> ProbeAttempt {
         let candidates = [
             homeDirectoryURL.appendingPathComponent(".local/bin/claude").path,
             "/usr/local/bin/claude",
@@ -228,11 +494,11 @@ struct LocalUsageCollector: Sendable {
             homeDirectoryURL.appendingPathComponent("homebrew/bin/claude").path
         ]
         guard let claudeURL = resolveExecutable(candidates: candidates) else {
-            return nil
+            return .failed("claude bulunamadı")
         }
 
         let req = "{\"type\":\"control_request\",\"request_id\":\"usage-1\",\"request\":{\"subtype\":\"get_usage\",\"skip_behaviors\":true}}\n"
-        return runOneShotProcess(
+        let result = runOneShotProcess(
             executable: claudeURL,
             arguments: [
                 "--print",
@@ -246,8 +512,25 @@ struct LocalUsageCollector: Sendable {
                 "--settings", "{\"disableAllHooks\":true}"
             ],
             stdinString: req,
-            timeout: 10.0
+            timeout: 15.0,
+            completionMarker: "\"control_response\""
         )
+        guard let data = result.data else {
+            return .failed(result.failure ?? "çıktı yok")
+        }
+        if let controlObj = firstMatchingJSONLine(in: data, matchingType: "control_response") {
+            let outer = controlObj["response"] as? [String: Any]
+            if (outer?["subtype"] as? String) != "success" {
+                let message = (outer?["error"] as? String).map { String($0.prefix(120)) } ?? "hata yanıtı"
+                return .failed("get_usage: \(message)")
+            }
+            if let payload = outer?["response"] as? [String: Any],
+               let available = payload["rate_limits_available"] as? Bool, !available {
+                return .failed("rate_limits_available=false")
+            }
+            return .success(data)
+        }
+        return .failed("control_response yok (\(result.failure ?? "çıkış \(result.exitCode.map(String.init) ?? "?")"))")
     }
 
     private func collectClaudeLocalTranscriptFallback(_ subscription: AISubscription, now: Date) -> AISubscription {
@@ -326,14 +609,17 @@ struct LocalUsageCollector: Sendable {
 
     // MARK: - Antigravity
 
-    private func collectAntigravityUsage(_ subscription: AISubscription, now: Date) -> AISubscription {
-        if allowLiveProbes,
-           let liveData = fetchAntigravityLiveQuotaData(),
-           let liveUpdated = applyAntigravityQuotaData(liveData, to: subscription, now: now) {
-            return liveUpdated
-        }
-
-        return collectAntigravityLocalFallback(subscription, now: now)
+    private func collectAntigravityUsage(_ subscription: AISubscription, now: Date, force: Bool) -> AISubscription {
+        collectWithLiveSnapshot(
+            subscription,
+            providerKey: LocalProviderKey.antigravity.rawValue,
+            now: now,
+            force: force,
+            probe: fetchAntigravityLiveQuotaData,
+            parse: { data, readAt in parseAntigravityQuota(data, readAt: readAt) },
+            fallback: { _, _ in nil },
+            legacyFallback: collectAntigravityLocalFallback
+        )
     }
 
     func applyAntigravityQuotaData(
@@ -341,113 +627,111 @@ struct LocalUsageCollector: Sendable {
         to subscription: AISubscription,
         now: Date
     ) -> AISubscription? {
+        guard let snapshot = parseAntigravityQuota(data, readAt: now) else { return nil }
+        var updated = Self.render(snapshot, onto: subscription, now: now, status: .live, measuredAt: now)
+        updated.lastLiveReadAt = now
+        updated.liveSnapshot = snapshot
+        return updated
+    }
+
+    /// Cloud Code `retrieveUserQuota` model kovalarını Gemini ve Claude/GPT gruplarına ayırır.
+    /// Model başına `remainingFraction`, Antigravity uygulamasının model listesinde gösterdiği değerle aynıdır;
+    /// `retrieveUserQuotaSummary` grupları yalnız model kovası yoksa kullanılır (gözlemde bu özet %100 kalan
+    /// gösterirken model kovaları %42 kalan gösteriyordu).
+    func parseAntigravityQuota(_ data: Data, readAt: Date) -> LiveQuotaSnapshot? {
         guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return nil
         }
 
         let isoWithFractional = makeISOFormatter(fractionalSeconds: true)
         let isoBasic = makeISOFormatter(fractionalSeconds: false)
+        func date(_ raw: Any?) -> Date? {
+            (raw as? String).flatMap { parseISODate($0, fractional: isoWithFractional, basic: isoBasic) }
+        }
 
-        var claudeGptFiveHourUsed: Double?
-        var claudeGptFiveHourReset: Date?
-        var claudeGptWeeklyUsed: Double?
-        var claudeGptWeeklyReset: Date?
+        struct Group {
+            var used: Double?
+            var reset: Date?
 
-        if let summary = root["summary"] as? [String: Any],
-           let groups = summary["groups"] as? [[String: Any]] {
-            for group in groups {
-                let buckets = group["buckets"] as? [[String: Any]] ?? []
-                for bucket in buckets {
-                    guard let remaining = doubleValueIfPresent(bucket["remainingFraction"]) else { continue }
-                    let usedPct = max(0.0, min(100.0, (1.0 - remaining) * 100.0))
-                    let resetDate = (bucket["resetTime"] as? String).flatMap {
-                        parseISODate($0, fractional: isoWithFractional, basic: isoBasic)
-                    }
-                    let windowRaw = (bucket["window"] as? String ?? "").lowercased()
-                    if windowRaw == "weekly" || windowRaw == "7d" {
-                        claudeGptWeeklyUsed = max(claudeGptWeeklyUsed ?? 0.0, usedPct)
-                        if claudeGptWeeklyReset == nil { claudeGptWeeklyReset = resetDate }
-                    } else if windowRaw == "5h" || windowRaw == "session" {
-                        claudeGptFiveHourUsed = max(claudeGptFiveHourUsed ?? 0.0, usedPct)
-                        if claudeGptFiveHourReset == nil { claudeGptFiveHourReset = resetDate }
-                    }
+            mutating func offer(used candidate: Double, reset candidateReset: Date?) {
+                if let current = used, candidate <= current {
+                    if candidate == current, reset == nil { reset = candidateReset }
+                    return
                 }
+                used = candidate
+                reset = candidateReset
             }
         }
 
-        var geminiUsed: Double?
-        var geminiReset: Date?
-        var bucketClaudeGptUsed: Double?
-        var bucketClaudeGptReset: Date?
+        var gemini = Group()
+        var claudeGpt = Group()
 
         if let quota = root["quota"] as? [String: Any],
            let buckets = quota["buckets"] as? [[String: Any]] {
             for bucket in buckets {
-                guard let modelID = bucket["modelId"] as? String else { continue }
-                let lowerID = modelID.lowercased()
-                if lowerID.hasPrefix("chat_") || lowerID.hasPrefix("tab_") {
+                guard let modelID = (bucket["modelId"] as? String)?.lowercased(),
+                      !modelID.hasPrefix("chat_"), !modelID.hasPrefix("tab_"),
+                      let remaining = doubleValueIfPresent(bucket["remainingFraction"]) else {
                     continue
                 }
-                guard let remaining = doubleValueIfPresent(bucket["remainingFraction"]) else { continue }
                 let usedPct = max(0.0, min(100.0, (1.0 - remaining) * 100.0))
-                let resetDate = (bucket["resetTime"] as? String).flatMap {
-                    parseISODate($0, fractional: isoWithFractional, basic: isoBasic)
-                }
-
-                if lowerID.contains("gemini") {
-                    if let current = geminiUsed {
-                        if usedPct > current {
-                            geminiUsed = usedPct
-                            geminiReset = resetDate
-                        }
-                    } else {
-                        geminiUsed = usedPct
-                        geminiReset = resetDate
-                    }
-                } else if lowerID.contains("claude") || lowerID.contains("gpt") {
-                    if let current = bucketClaudeGptUsed {
-                        if usedPct > current {
-                            bucketClaudeGptUsed = usedPct
-                            bucketClaudeGptReset = resetDate
-                        }
-                    } else {
-                        bucketClaudeGptUsed = usedPct
-                        bucketClaudeGptReset = resetDate
-                    }
+                if modelID.contains("gemini") {
+                    gemini.offer(used: usedPct, reset: date(bucket["resetTime"]))
+                } else if modelID.contains("claude") || modelID.contains("gpt") {
+                    claudeGpt.offer(used: usedPct, reset: date(bucket["resetTime"]))
                 }
             }
         }
 
-        let effectiveClaudeGpt = subscription.windowType == .weekly
-            ? (claudeGptWeeklyUsed ?? bucketClaudeGptUsed ?? claudeGptFiveHourUsed)
-            : (claudeGptFiveHourUsed ?? bucketClaudeGptUsed)
-        let effectiveClaudeGptReset = subscription.windowType == .weekly
-            ? (claudeGptWeeklyReset ?? bucketClaudeGptReset ?? claudeGptFiveHourReset)
-            : (claudeGptFiveHourReset ?? bucketClaudeGptReset)
+        if claudeGpt.used == nil,
+           let summary = root["summary"] as? [String: Any],
+           let groups = summary["groups"] as? [[String: Any]] {
+            for group in groups {
+                let name = ((group["displayName"] as? String) ?? "").lowercased()
+                guard name.contains("claude") || name.contains("gpt") else { continue }
+                for bucket in group["buckets"] as? [[String: Any]] ?? [] {
+                    guard let remaining = doubleValueIfPresent(bucket["remainingFraction"]) else { continue }
+                    let usedPct = max(0.0, min(100.0, (1.0 - remaining) * 100.0))
+                    claudeGpt.offer(used: usedPct, reset: date(bucket["resetTime"]))
+                }
+            }
+        }
 
-        guard geminiUsed != nil || effectiveClaudeGpt != nil else {
+        guard gemini.used != nil || claudeGpt.used != nil else {
             return nil
         }
 
-        let resolvedGemini = geminiUsed ?? 0.0
-        let resolvedClaudeGpt = effectiveClaudeGpt ?? 0.0
-        let primaryUsed = max(resolvedGemini, resolvedClaudeGpt)
-        let primaryReset: Date? = resolvedGemini >= resolvedClaudeGpt
-            ? (geminiReset ?? effectiveClaudeGptReset)
-            : (effectiveClaudeGptReset ?? geminiReset)
+        // Pencere, yenilenmeye kalan süreden çıkarılır: ≤ 6 saat → 5 saatlik, > 1 gün → haftalık.
+        // (Gözlem: Gemini modelleri 5 saatte, Claude/GPT modelleri haftada bir yenileniyor.)
+        func window(for reset: Date?) -> SubscriptionWindowType? {
+            guard let reset else { return nil }
+            let remaining = reset.timeIntervalSince(readAt)
+            if remaining <= 6 * 3600 { return .fiveHour }
+            if remaining > 24 * 3600 { return .weekly }
+            return nil
+        }
 
-        var updated = subscription
-        updated.usedAmount = roundTwoDecimals(primaryUsed)
-        updated.totalLimit = 100
-        updated.unitLabel = "%"
-        updated.resetsAt = primaryReset
-        updated.resetDescription = primaryReset == nil ? "Antigravity kotası" : nil
-        updated.subtitle = "Gemini: %\(Int(resolvedGemini.rounded())) • Claude/GPT: %\(Int(resolvedClaudeGpt.rounded()))"
-        updated.lastUpdated = now
-        return updated
+        let geminiWindow = window(for: gemini.reset)
+        let claudeGptWindow = window(for: claudeGpt.reset)
+        // Gruplar farklı pencerelerdeyse etikete pencere eklenir ("Gemini · 5 saat"); aynıysa satır başlığı yeterlidir.
+        let windowsDiffer = geminiWindow != nil && claudeGptWindow != nil && geminiWindow != claudeGptWindow
+        func label(_ name: String, _ window: SubscriptionWindowType?) -> String {
+            guard windowsDiffer, let window else { return name }
+            return "\(name) · \(Self.readingWindowSuffix(window))"
+        }
+
+        return LiveQuotaSnapshot(
+            readAt: readAt,
+            readings: [
+                QuotaReading(label: label("Gemini", geminiWindow), usedPercent: gemini.used ?? 0, resetsAt: gemini.reset, window: geminiWindow),
+                QuotaReading(label: label("Claude/GPT", claudeGptWindow), usedPercent: claudeGpt.used ?? 0, resetsAt: claudeGpt.reset, window: claudeGptWindow)
+            ],
+            note: nil,
+            primaryRule: .maximum
+        )
     }
 
-    private func fetchAntigravityLiveQuotaData() -> Data? {
+    private func fetchAntigravityLiveQuotaData() -> ProbeAttempt {
         let omniRouteDir = homeDirectoryURL.appendingPathComponent(".omniroute", isDirectory: true)
         let dbURL = omniRouteDir.appendingPathComponent("storage.sqlite")
         let envURL = omniRouteDir.appendingPathComponent(".env")
@@ -459,7 +743,7 @@ struct LocalUsageCollector: Sendable {
         guard let serverJSPath = serverJSCandidates.first(where: { FileManager.default.fileExists(atPath: $0) }),
               FileManager.default.fileExists(atPath: dbURL.path),
               FileManager.default.fileExists(atPath: envURL.path) else {
-            return nil
+            return .failed("OmniRoute kurulu değil")
         }
 
         let nodeCandidates = [
@@ -470,7 +754,7 @@ struct LocalUsageCollector: Sendable {
             "/opt/homebrew/bin/node"
         ]
         guard let nodeURL = resolveExecutable(candidates: nodeCandidates) else {
-            return nil
+            return .failed("node bulunamadı")
         }
 
         let jsScript = """
@@ -483,7 +767,7 @@ struct LocalUsageCollector: Sendable {
         const serverPath = process.env.OMNIROUTE_SERVER_JS;
         const srv = fs.readFileSync(serverPath, "utf8");
         const edIdx = srv.indexOf("EMBEDDED_DEFAULTS = {");
-        if (edIdx === -1) process.exit(1);
+        if (edIdx === -1) process.exit(2);
         const edSlice = srv.slice(edIdx, edIdx + 8000);
         const mask = "omniroute-public-v1";
         function extractArr(name) {
@@ -494,7 +778,7 @@ struct LocalUsageCollector: Sendable {
         }
         const cid = extractArr("antigravity_id");
         const csec = extractArr("antigravity_alt");
-        if (!cid || !csec) process.exit(1);
+        if (!cid || !csec) process.exit(2);
 
         let secret = null;
         for (const line of fs.readFileSync(path.join(home, ".omniroute", ".env"), "utf8").split("\\n")) {
@@ -502,7 +786,7 @@ struct LocalUsageCollector: Sendable {
             secret = line.trim().split("=", 2)[1].replace(/^["'](.*)["']$/, "$1");
           }
         }
-        if (!secret) process.exit(1);
+        if (!secret) process.exit(3);
         const key = crypto.scryptSync(secret, "omniroute-field-encryption-v1", 32);
         function dec(v) {
           if (!v || !v.startsWith("enc:v1:")) return v;
@@ -516,9 +800,9 @@ struct LocalUsageCollector: Sendable {
         const row = db.prepare(
           "SELECT provider, refresh_token, project_id FROM provider_connections WHERE provider IN ('antigravity', 'agy') AND is_active = 1 AND refresh_token IS NOT NULL ORDER BY CASE WHEN provider = 'antigravity' THEN 0 ELSE 1 END LIMIT 1"
         ).get();
-        if (!row) process.exit(1);
+        if (!row) process.exit(4);
         const rt = dec(row.refresh_token);
-        if (!rt) process.exit(1);
+        if (!rt) process.exit(4);
 
         const tokRes = await fetch("https://oauth2.googleapis.com/token", {
           method: "POST",
@@ -529,12 +813,12 @@ struct LocalUsageCollector: Sendable {
             refresh_token: rt,
             grant_type: "refresh_token"
           }),
-          signal: AbortSignal.timeout(6000)
+          signal: AbortSignal.timeout(9000)
         });
-        if (!tokRes.ok) process.exit(1);
+        if (!tokRes.ok) process.exit(5);
         const tokData = await tokRes.json();
         const accessToken = tokData.access_token;
-        if (!accessToken) process.exit(1);
+        if (!accessToken) process.exit(5);
 
         async function postQuota(endpoint) {
           const res = await fetch(`https://daily-cloudcode-pa.googleapis.com/v1internal:${endpoint}`, {
@@ -545,7 +829,7 @@ struct LocalUsageCollector: Sendable {
               "User-Agent": "antigravity/1.104.0 (darwin; arm64)"
             },
             body: JSON.stringify(row.project_id ? { project: row.project_id } : {}),
-            signal: AbortSignal.timeout(6000)
+            signal: AbortSignal.timeout(9000)
           });
           return res.ok ? await res.json() : null;
         }
@@ -554,10 +838,11 @@ struct LocalUsageCollector: Sendable {
           postQuota("retrieveUserQuotaSummary"),
           postQuota("retrieveUserQuota")
         ]);
+        if (!summary && !quota) process.exit(6);
         process.stdout.write(JSON.stringify({ summary, quota }) + "\\n");
         """
 
-        return runOneShotProcess(
+        let result = runOneShotProcess(
             executable: nodeURL,
             arguments: ["--no-warnings", "--input-type=module", "-e", jsScript],
             stdinString: nil,
@@ -565,8 +850,19 @@ struct LocalUsageCollector: Sendable {
                 "LIMITWIDGET_HOME": homeDirectoryURL.path,
                 "OMNIROUTE_SERVER_JS": serverJSPath
             ],
-            timeout: 10.0
+            timeout: 20.0
         )
+        if let data = result.data, result.exitCode == 0 {
+            return .success(data)
+        }
+        switch result.exitCode {
+        case 2: return .failed("OmniRoute istemci bilgisi okunamadı")
+        case 3: return .failed("OmniRoute anahtarı yok")
+        case 4: return .failed("OmniRoute'ta etkin Antigravity hesabı yok")
+        case 5: return .failed("Google oturumu yenilenemedi")
+        case 6: return .failed("kota uç noktaları yanıt vermedi")
+        default: return .failed(result.failure ?? "node çıkış \(result.exitCode.map(String.init) ?? "?")")
+        }
     }
 
     private func collectAntigravityLocalFallback(_ subscription: AISubscription, now: Date) -> AISubscription {
@@ -624,28 +920,21 @@ struct LocalUsageCollector: Sendable {
 
     // MARK: - Codex
 
-    private struct CodexRateLimitSnapshot {
-        let primaryUsedPercent: Double
-        let primaryResetsAt: Date?
-        let secondaryUsedPercent: Double
-        let secondaryResetsAt: Date?
-        let subtitleTag: String?
-    }
-
-    private func collectCodexUsage(_ subscription: AISubscription, now: Date) -> AISubscription {
-        if allowLiveProbes,
-           let liveData = fetchCodexLiveRateLimits(),
-           let liveUpdated = applyCodexAppServerData(liveData, to: subscription, now: now) {
-            return liveUpdated
-        }
-
-        let codexDir = homeDirectoryURL.appendingPathComponent(".codex", isDirectory: true)
-        guard FileManager.default.fileExists(atPath: codexDir.path),
-              let snapshot = latestCodexSnapshot(in: codexDir) else {
-            return subscription
-        }
-
-        return applyCodexSnapshot(snapshot, to: subscription, now: now)
+    private func collectCodexUsage(_ subscription: AISubscription, now: Date, force: Bool) -> AISubscription {
+        collectWithLiveSnapshot(
+            subscription,
+            providerKey: LocalProviderKey.codex.rawValue,
+            now: now,
+            force: force,
+            probe: fetchCodexLiveRateLimits,
+            parse: { data, readAt in parseCodexAppServerData(data, readAt: readAt) },
+            fallback: { _, _ in
+                let codexDir = homeDirectoryURL.appendingPathComponent(".codex", isDirectory: true)
+                guard FileManager.default.fileExists(atPath: codexDir.path) else { return nil }
+                // Yedekte model adı değil, son canlı okumanın plan etiketi ("Plus") gösterilir; bilinmiyorsa etiket yok.
+                return latestCodexSnapshot(in: codexDir, planNote: subscription.liveSnapshot?.note)
+            }
+        )
     }
 
     func applyCodexAppServerData(
@@ -653,6 +942,14 @@ struct LocalUsageCollector: Sendable {
         to subscription: AISubscription,
         now: Date
     ) -> AISubscription? {
+        guard let snapshot = parseCodexAppServerData(data, readAt: now) else { return nil }
+        var updated = Self.render(snapshot, onto: subscription, now: now, status: .live, measuredAt: now)
+        updated.lastLiveReadAt = now
+        updated.liveSnapshot = snapshot
+        return updated
+    }
+
+    func parseCodexAppServerData(_ data: Data, readAt: Date) -> LiveQuotaSnapshot? {
         guard let linesText = String(data: data, encoding: .utf8) else {
             return nil
         }
@@ -674,65 +971,71 @@ struct LocalUsageCollector: Sendable {
         }
 
         let byLimitID = result["rateLimitsByLimitId"] as? [String: Any]
-        guard let rateLimits = (result["rateLimits"] as? [String: Any])
-            ?? (byLimitID?["codex"] as? [String: Any]) else {
+        let topLevel = result["rateLimits"] as? [String: Any]
+        guard let rateLimits = topLevel ?? (byLimitID?["codex"] as? [String: Any]) else {
             return nil
         }
 
-        let primary = rateLimits["primary"] as? [String: Any]
-        let secondary = rateLimits["secondary"] as? [String: Any]
-        let planType = (rateLimits["planType"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let planType = ((rateLimits["planType"] as? String) ?? (topLevel?["planType"] as? String))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         let formattedPlan = planType.flatMap { $0.isEmpty ? nil : $0.capitalized }
 
-        let snapshot = CodexRateLimitSnapshot(
-            primaryUsedPercent: doubleValue(primary?["usedPercent"]),
-            primaryResetsAt: epochDate(primary?["resetsAt"]),
-            secondaryUsedPercent: doubleValue(secondary?["usedPercent"]),
-            secondaryResetsAt: epochDate(secondary?["resetsAt"]),
-            subtitleTag: formattedPlan
-        )
-        return applyCodexSnapshot(snapshot, to: subscription, now: now)
+        let windows = [rateLimits["primary"], rateLimits["secondary"]].enumerated().compactMap { index, raw -> CodexWindow? in
+            guard let dict = raw as? [String: Any],
+                  let used = doubleValueIfPresent(dict["usedPercent"]) else { return nil }
+            return CodexWindow(
+                orderIndex: index,
+                usedPercent: used,
+                minutes: doubleValueIfPresent(dict["windowDurationMins"]),
+                resetsAt: epochDate(dict["resetsAt"])
+            )
+        }
+        guard !windows.isEmpty else { return nil }
+        return Self.codexSnapshot(windows: windows, note: formattedPlan, readAt: readAt)
     }
 
-    private func applyCodexSnapshot(
-        _ snapshot: CodexRateLimitSnapshot,
-        to subscription: AISubscription,
-        now: Date
-    ) -> AISubscription {
-        let activePrimaryPercent: Double
-        if let primaryReset = snapshot.primaryResetsAt, primaryReset > now {
-            activePrimaryPercent = snapshot.primaryUsedPercent
-        } else {
-            activePrimaryPercent = 0
-        }
-
-        let activeSecondaryPercent: Double
-        if let secondaryReset = snapshot.secondaryResetsAt, secondaryReset > now {
-            activeSecondaryPercent = snapshot.secondaryUsedPercent
-        } else {
-            activeSecondaryPercent = 0
-        }
-
-        var updated = subscription
-        if subscription.windowType == .fiveHour {
-            updated.usedAmount = roundTwoDecimals(activePrimaryPercent)
-            updated.resetsAt = (snapshot.primaryResetsAt ?? .distantPast) > now ? snapshot.primaryResetsAt : nil
-            updated.resetDescription = updated.resetsAt == nil ? "5 saatlik pencere sıfır" : nil
-        } else {
-            updated.usedAmount = roundTwoDecimals(activeSecondaryPercent)
-            updated.resetsAt = (snapshot.secondaryResetsAt ?? .distantPast) > now ? snapshot.secondaryResetsAt : nil
-            updated.resetDescription = updated.resetsAt == nil ? "Haftalık pencere sıfır" : nil
-        }
-        updated.totalLimit = 100
-        updated.unitLabel = "%"
-
-        let tagSuffix = snapshot.subtitleTag.map { " (\($0))" } ?? ""
-        updated.subtitle = "5sa: %\(Int(activePrimaryPercent.rounded())) • Haftalık: %\(Int(activeSecondaryPercent.rounded()))\(tagSuffix)"
-        updated.lastUpdated = now
-        return updated
+    struct CodexWindow: Sendable {
+        let orderIndex: Int
+        let usedPercent: Double
+        let minutes: Double?
+        let resetsAt: Date?
     }
 
-    private func fetchCodexLiveRateLimits() -> Data? {
+    /// Codex pencerelerini sıraya değil süreye göre eşler: 300 dk → 5 saat, 10080 dk → haftalık.
+    /// Süre yoksa eski sıra varsayımı kullanılır (birincil 5 saat, ikincil haftalık).
+    static func codexSnapshot(windows: [CodexWindow], note: String?, readAt: Date) -> LiveQuotaSnapshot {
+        func classify(_ window: CodexWindow) -> SubscriptionWindowType {
+            guard let minutes = window.minutes, minutes > 0 else {
+                return window.orderIndex == 0 ? .fiveHour : .weekly
+            }
+            if minutes <= 6 * 60 { return .fiveHour }
+            if minutes <= 2 * 24 * 60 { return .daily }
+            if minutes <= 8 * 24 * 60 { return .weekly }
+            return .monthly
+        }
+
+        var byWindow: [SubscriptionWindowType: CodexWindow] = [:]
+        for window in windows {
+            let kind = classify(window)
+            if byWindow[kind] == nil { byWindow[kind] = window }
+        }
+
+        let order: [(SubscriptionWindowType, String)] = [
+            (.fiveHour, "5sa"), (.daily, "Gün"), (.weekly, "Haftalık"), (.monthly, "Ay")
+        ]
+        var readings: [QuotaReading] = []
+        for (kind, label) in order {
+            if let window = byWindow[kind] {
+                readings.append(QuotaReading(label: label, usedPercent: window.usedPercent, resetsAt: window.resetsAt, window: kind))
+            } else if kind == .fiveHour || kind == .weekly {
+                // Mevcut alt başlık düzeni iki pencereyi de gösterir.
+                readings.append(QuotaReading(label: label, usedPercent: 0, resetsAt: nil, window: kind))
+            }
+        }
+        return LiveQuotaSnapshot(readAt: readAt, readings: readings, note: note, primaryRule: .matchWindow)
+    }
+
+    private func fetchCodexLiveRateLimits() -> ProbeAttempt {
         let candidates = [
             homeDirectoryURL.appendingPathComponent(".npm-global/bin/codex").path,
             "/Applications/Codex.app/Contents/Resources/codex",
@@ -742,7 +1045,7 @@ struct LocalUsageCollector: Sendable {
             homeDirectoryURL.appendingPathComponent("homebrew/bin/codex").path
         ]
         guard let codexURL = resolveExecutable(candidates: candidates) else {
-            return nil
+            return .failed("codex bulunamadı")
         }
 
         let process = Process()
@@ -759,7 +1062,7 @@ struct LocalUsageCollector: Sendable {
         do {
             try process.run()
         } catch {
-            return nil
+            return .failed("codex başlatılamadı")
         }
 
         let rpcPayload = [
@@ -787,7 +1090,7 @@ struct LocalUsageCollector: Sendable {
             }
         }
 
-        _ = semaphore.wait(timeout: .now() + 7.0)
+        let waitResult = semaphore.wait(timeout: .now() + 12.0)
         stdoutHandle.readabilityHandler = nil
         try? stdinPipe.fileHandleForWriting.close()
         if process.isRunning {
@@ -795,10 +1098,18 @@ struct LocalUsageCollector: Sendable {
         }
         process.waitUntilExit()
 
-        return state.matchedData()
+        guard let matched = state.matchedData() else {
+            return .failed(waitResult == .timedOut ? "zaman aşımı (12 sn)" : "yanıt gelmeden kapandı")
+        }
+        if let obj = try? JSONSerialization.jsonObject(with: matched) as? [String: Any],
+           let error = obj["error"] as? [String: Any] {
+            let message = (error["message"] as? String).map { String($0.prefix(120)) } ?? "hata"
+            return .failed("rateLimits/read: \(message)")
+        }
+        return .success(matched)
     }
 
-    private func latestCodexSnapshot(in codexDir: URL) -> CodexRateLimitSnapshot? {
+    private func latestCodexSnapshot(in codexDir: URL, planNote: String?) -> FallbackCandidate? {
         var candidates: [(url: URL, model: String?)] = []
         let dbURL = codexDir.appendingPathComponent("state_5.sqlite")
 
@@ -829,9 +1140,15 @@ struct LocalUsageCollector: Sendable {
             candidates = files.prefix(10).map { ($0, nil) }
         }
 
+        let isoWithFractional = makeISOFormatter(fractionalSeconds: true)
+        let isoBasic = makeISOFormatter(fractionalSeconds: false)
+
+        // En yeni rollout'tan değil, en yeni zaman damgalı hız sınırı satırından al.
+        var best: (date: Date?, rateLimits: [String: Any], model: String?)?
         for candidate in candidates {
             guard FileManager.default.fileExists(atPath: candidate.url.path) else { continue }
             var lastRateLimits: [String: Any]?
+            var lastDate: Date?
             enumerateMatchingLines(in: candidate.url, containing: "rate_limits") { line in
                 guard let obj = parseJSONDictionary(line),
                       let payload = obj["payload"] as? [String: Any],
@@ -839,22 +1156,33 @@ struct LocalUsageCollector: Sendable {
                     return
                 }
                 lastRateLimits = rateLimits
+                lastDate = (obj["timestamp"] as? String).flatMap {
+                    parseISODate($0, fractional: isoWithFractional, basic: isoBasic)
+                }
             }
-
-            if let rateLimits = lastRateLimits {
-                let primary = rateLimits["primary"] as? [String: Any]
-                let secondary = rateLimits["secondary"] as? [String: Any]
-                return CodexRateLimitSnapshot(
-                    primaryUsedPercent: doubleValue(primary?["used_percent"]),
-                    primaryResetsAt: epochDate(primary?["resets_at"]),
-                    secondaryUsedPercent: doubleValue(secondary?["used_percent"]),
-                    secondaryResetsAt: epochDate(secondary?["resets_at"]),
-                    subtitleTag: candidate.model
-                )
+            guard let rateLimits = lastRateLimits else { continue }
+            if let current = best {
+                if let lastDate, let currentDate = current.date, lastDate > currentDate {
+                    best = (lastDate, rateLimits, candidate.model)
+                }
+            } else {
+                best = (lastDate, rateLimits, candidate.model)
             }
         }
 
-        return nil
+        guard let best else { return nil }
+        let windows = [best.rateLimits["primary"], best.rateLimits["secondary"]].enumerated().compactMap { index, raw -> CodexWindow? in
+            guard let dict = raw as? [String: Any] else { return nil }
+            return CodexWindow(
+                orderIndex: index,
+                usedPercent: doubleValue(dict["used_percent"]),
+                minutes: doubleValueIfPresent(dict["window_minutes"]),
+                resetsAt: epochDate(dict["resets_at"])
+            )
+        }
+        guard !windows.isEmpty else { return nil }
+        let snapshot = Self.codexSnapshot(windows: windows, note: planNote, readAt: best.date ?? .distantPast)
+        return FallbackCandidate(snapshot: snapshot, sampledAt: best.date)
     }
 
     private func resolveCodexRolloutURL(_ rawPath: String, codexDir: URL) -> URL {
@@ -1102,13 +1430,23 @@ struct LocalUsageCollector: Sendable {
         return env
     }
 
+    struct ProcessOutput: Sendable {
+        let data: Data?
+        let exitCode: Int32?
+        let failure: String?
+    }
+
+    /// Süreci çalıştırır ve stdout'u toplar. `completionMarker` verilirse o işareti taşıyan satır tamamlanınca
+    /// süreç beklenmeden sonlandırılır (arka planda stdout'u açık tutan alt süreçler EOF'u geciktiremez).
+    /// Çıkış kodu sıfır olmasa da toplanan çıktı döner; geçerliliğine ayrıştırıcı karar verir.
     private func runOneShotProcess(
         executable: URL,
         arguments: [String],
         stdinString: String?,
         extraEnv: [String: String] = [:],
-        timeout: TimeInterval
-    ) -> Data? {
+        timeout: TimeInterval,
+        completionMarker: String? = nil
+    ) -> ProcessOutput {
         let process = Process()
         process.executableURL = executable
         process.arguments = arguments
@@ -1121,10 +1459,23 @@ struct LocalUsageCollector: Sendable {
         let stdinPipe = Pipe()
         process.standardInput = stdinPipe
 
+        let buffer = LockedProcessBuffer(marker: completionMarker.map { Data($0.utf8) })
+        let semaphore = DispatchSemaphore(value: 0)
+        let stdoutHandle = stdoutPipe.fileHandleForReading
+        stdoutHandle.readabilityHandler = { handle in
+            let chunk = handle.availableData
+            if chunk.isEmpty {
+                if buffer.markEOF() { semaphore.signal() }
+                return
+            }
+            if buffer.append(chunk) { semaphore.signal() }
+        }
+
         do {
             try process.run()
         } catch {
-            return nil
+            stdoutHandle.readabilityHandler = nil
+            return ProcessOutput(data: nil, exitCode: nil, failure: "başlatılamadı")
         }
 
         if let stdinString, let inputData = stdinString.data(using: .utf8) {
@@ -1132,25 +1483,26 @@ struct LocalUsageCollector: Sendable {
         }
         try? stdinPipe.fileHandleForWriting.close()
 
-        let box = LockedDataBox()
-        let readGroup = DispatchGroup()
-        readGroup.enter()
-        DispatchQueue.global(qos: .utility).async {
-            let output = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
-            box.set(output)
-            readGroup.leave()
+        let waitResult = semaphore.wait(timeout: .now() + timeout)
+        stdoutHandle.readabilityHandler = nil
+        if process.isRunning {
+            process.terminate()
         }
-
-        let waitResult = readGroup.wait(timeout: .now() + timeout)
-        if waitResult == .timedOut {
-            if process.isRunning {
-                process.terminate()
-            }
-            return nil
-        }
-
         process.waitUntilExit()
-        return process.terminationStatus == 0 ? box.get() : nil
+
+        let collected = buffer.snapshot()
+        let exitCode = process.terminationReason == .exit ? process.terminationStatus : nil
+        if waitResult == .timedOut {
+            return ProcessOutput(
+                data: collected.isEmpty ? nil : collected,
+                exitCode: exitCode,
+                failure: "zaman aşımı (\(Int(timeout)) sn)"
+            )
+        }
+        if collected.isEmpty {
+            return ProcessOutput(data: nil, exitCode: exitCode, failure: "çıktı yok (çıkış \(exitCode.map(String.init) ?? "sinyal"))")
+        }
+        return ProcessOutput(data: collected, exitCode: exitCode, failure: nil)
     }
 
     private func firstMatchingJSONLine(in data: Data, matchingType: String) -> [String: Any]? {
@@ -1391,5 +1743,63 @@ private final class LockedCodexBuffer: @unchecked Sendable {
         let copy = foundLineData
         lock.unlock()
         return copy
+    }
+}
+
+private final class LockedProcessBuffer: @unchecked Sendable {
+    private let lock = NSLock()
+    private var buffer = Data()
+    private let marker: Data?
+    private var signaled = false
+
+    init(marker: Data?) {
+        self.marker = marker
+    }
+
+    /// İşaret satırı tamamlandığında bir kez true döner.
+    func append(_ chunk: Data) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        buffer.append(chunk)
+        guard !signaled, let marker,
+              let range = buffer.range(of: marker),
+              buffer[range.upperBound...].contains(UInt8(ascii: "\n")) else {
+            return false
+        }
+        signaled = true
+        return true
+    }
+
+    func markEOF() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !signaled else { return false }
+        signaled = true
+        return true
+    }
+
+    func snapshot() -> Data {
+        lock.lock()
+        let copy = buffer
+        lock.unlock()
+        return copy
+    }
+}
+
+/// Canlı sorgu sonuçlarını birleşik günlüğe yazar (gizli veri içermez):
+/// `log show --predicate 'subsystem == "com.hayriodabas.LimitWidget"' --info`
+enum ProbeLog {
+    private static let logger = Logger(subsystem: "com.hayriodabas.LimitWidget", category: "probe")
+
+    static func success(_ provider: String, attempt: Int, seconds: TimeInterval) {
+        logger.info("canlı OK \(provider, privacy: .public) deneme=\(attempt) süre=\(String(format: "%.2f", seconds), privacy: .public)s")
+    }
+
+    static func failure(_ provider: String, attempt: Int, seconds: TimeInterval, reason: String) {
+        logger.error("canlı HATA \(provider, privacy: .public) deneme=\(attempt) süre=\(String(format: "%.2f", seconds), privacy: .public)s neden=\(reason, privacy: .public)")
+    }
+
+    static func fallback(_ provider: String, kind: String) {
+        logger.notice("yedek \(provider, privacy: .public): \(kind, privacy: .public)")
     }
 }

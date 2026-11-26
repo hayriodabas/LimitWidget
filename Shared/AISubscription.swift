@@ -146,6 +146,46 @@ enum LocalProviderKey: String, Codable, CaseIterable, Identifiable, Sendable {
     }
 }
 
+/// Gösterilen kota değerinin nereden ve ne kadar taze geldiği.
+enum UsageReadStatus: String, Codable, Sendable {
+    /// Son turda canlı kaynaktan okundu.
+    case live
+    /// Canlı okunamadı; son başarılı canlı okuma gösteriliyor.
+    case stale
+    /// Canlı okunamadı; son canlı okumadan daha yeni yerel yedek gösteriliyor.
+    case cached
+    /// Hiçbir güvenilir kaynaktan okunamadı.
+    case unavailable
+}
+
+/// Bir kota penceresinin (5 saat, haftalık) veya model grubunun okunan değeri.
+struct QuotaReading: Codable, Equatable, Sendable {
+    /// Alt başlıkta görünen etiket: "5sa", "Haftalık", "Gemini", "Fable".
+    var label: String
+    /// Kullanılan yüzde (0-100).
+    var usedPercent: Double
+    var resetsAt: Date?
+    /// Seçilebilir dönemle eşleşen pencere; model grupları için nil olabilir.
+    var window: SubscriptionWindowType?
+    /// Aboneliğin ana değeri bu okumadan mı geliyor (yalnız gösterilen okumalarda dolu).
+    var isPrimary: Bool? = nil
+}
+
+/// Bir sağlayıcıdan tek seferde okunan tüm kota pencereleri.
+struct LiveQuotaSnapshot: Codable, Equatable, Sendable {
+    enum PrimaryRule: String, Codable, Sendable {
+        /// Ana değer, aboneliğin seçili dönemiyle eşleşen penceredir.
+        case matchWindow
+        /// Ana değer, en dolu okumadır (Antigravity model grupları).
+        case maximum
+    }
+
+    var readAt: Date
+    var readings: [QuotaReading]
+    var note: String?
+    var primaryRule: PrimaryRule
+}
+
 /// Tek bir yapay zeka aboneliğinin kullanım ve limit durumunu temsil eder.
 struct AISubscription: Identifiable, Codable, Equatable, Sendable {
     var id: UUID
@@ -163,6 +203,19 @@ struct AISubscription: Identifiable, Codable, Equatable, Sendable {
     var isEnabled: Bool
     var sortOrder: Int
     var lastUpdated: Date
+    /// Gösterilen değerin tazeliği; nil eski kayıt veya manuel/OpenCode okuması demektir.
+    var readStatus: UsageReadStatus?
+    /// Son başarılı canlı okuma zamanı.
+    var lastLiveReadAt: Date?
+    /// Gösterilen değerin ölçüldüğü an (canlı okuma veya yerel yedek örneği).
+    var valueMeasuredAt: Date?
+    /// Son başarılı canlı okumanın tüm pencereleri; canlı okuma başarısız olursa buradan gösterilir.
+    var liveSnapshot: LiveQuotaSnapshot?
+    /// Ana değerin okunduğu gerçek pencere (ör. Antigravity'de haftalık Claude/GPT kotası);
+    /// nil ise seçili `windowType` geçerlidir.
+    var displayWindow: SubscriptionWindowType?
+    /// Şu an gösterilen dönemlerin değeri ve yenilenmesi (ana dönem işaretli); nil ise alt başlıktan çıkarılır.
+    var displayedReadings: [QuotaReading]?
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -180,6 +233,12 @@ struct AISubscription: Identifiable, Codable, Equatable, Sendable {
         case isEnabled
         case sortOrder
         case lastUpdated
+        case readStatus
+        case lastLiveReadAt
+        case valueMeasuredAt
+        case liveSnapshot
+        case displayWindow
+        case displayedReadings
     }
 
     init(
@@ -234,6 +293,12 @@ struct AISubscription: Identifiable, Codable, Equatable, Sendable {
         isEnabled = try container.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? true
         sortOrder = try container.decodeIfPresent(Int.self, forKey: .sortOrder) ?? 0
         lastUpdated = try container.decodeIfPresent(Date.self, forKey: .lastUpdated) ?? Date()
+        readStatus = try? container.decodeIfPresent(UsageReadStatus.self, forKey: .readStatus)
+        lastLiveReadAt = try? container.decodeIfPresent(Date.self, forKey: .lastLiveReadAt)
+        valueMeasuredAt = try? container.decodeIfPresent(Date.self, forKey: .valueMeasuredAt)
+        liveSnapshot = try? container.decodeIfPresent(LiveQuotaSnapshot.self, forKey: .liveSnapshot)
+        displayWindow = try? container.decodeIfPresent(SubscriptionWindowType.self, forKey: .displayWindow)
+        displayedReadings = try? container.decodeIfPresent([QuotaReading].self, forKey: .displayedReadings)
     }
 
     /// 0.0 ile 1.0 arasına sıkıştırılmış doluluk oranı.
@@ -464,7 +529,39 @@ extension AISubscription {
     }
 
     var percentText: String {
-        Self.percentText(usagePercentage)
+        readStatus == .unavailable ? "—" : Self.percentText(usagePercentage)
+    }
+
+    /// Değer canlı değilse kısa tazelik notu: "Güncellenemedi · 12 dk önce okundu", "Okunamadı".
+    func freshnessNote(relativeTo now: Date = Date()) -> String? {
+        switch readStatus {
+        case .none, .live:
+            return nil
+        case .unavailable:
+            return "Okunamadı"
+        case .cached:
+            return valueMeasuredAt.map { "\(Self.agePhrase(since: $0, now: now)) okundu" } ?? "Yerel yedekten"
+        case .stale:
+            guard let measured = valueMeasuredAt ?? lastLiveReadAt else { return "Güncellenemedi" }
+            return "Güncellenemedi · \(Self.agePhrase(since: measured, now: now)) okundu"
+        }
+    }
+
+    /// "az önce", "12 dk önce", "3 sa önce", "2 g önce".
+    static func agePhrase(since date: Date, now: Date) -> String {
+        let minutes = Int(max(now.timeIntervalSince(date), 0) / 60)
+        if minutes < 1 { return "az önce" }
+        if minutes < 60 { return "\(minutes) dk önce" }
+        let hours = minutes / 60
+        if hours < 24 { return "\(hours) sa önce" }
+        return "\(hours / 24) g önce"
+    }
+
+    /// Panel satırındaki alt bilgi: tazelik notu (varsa) ve alt kotalar.
+    func rowDetailLine(relativeTo now: Date = Date()) -> String {
+        let base = compactMetricsSummary ?? baseSecondaryLine
+        guard let note = freshnessNote(relativeTo: now) else { return base }
+        return "\(note) · \(base)"
     }
 
     /// Alt kotaları okunur etiketlerle döndürür ("5sa" → "5 saat", "Hft" → "Haftalık").
@@ -502,8 +599,13 @@ extension AISubscription {
         return note
     }
 
-    /// Sağlayıcı adının altında gösterilen kısa açıklama.
+    /// Sağlayıcı adının altında gösterilen kısa açıklama (değer canlı değilse tazelik notuyla).
     var secondaryLine: String {
+        guard let note = freshnessNote() else { return baseSecondaryLine }
+        return "\(baseSecondaryLine) · \(note)"
+    }
+
+    private var baseSecondaryLine: String {
         if !subQuotaMetrics.isEmpty {
             let base = quotaKindLabel
             if let note = detailNote {
@@ -544,9 +646,14 @@ extension AISubscription {
 
     /// Cümle içinde kullanılacak dönem adı: "Haftalık kota", "5 saatlik kota".
     var quotaKindLabel: String {
-        let lower = windowType.displayName.lowercased(with: Locale(identifier: "tr_TR"))
+        let lower = effectiveWindow.displayName.lowercased(with: Locale(identifier: "tr_TR"))
         guard let first = lower.first else { return "Kota" }
         return String(first).uppercased(with: Locale(identifier: "tr_TR")) + lower.dropFirst() + " kota"
+    }
+
+    /// Gösterilen ana değerin penceresi: okunan pencere bilinirse o, yoksa seçili dönem.
+    var effectiveWindow: SubscriptionWindowType {
+        displayWindow ?? windowType
     }
 
     var sourceLabel: String {
@@ -571,5 +678,319 @@ extension AISubscription {
         case ("gün", .daily), ("günlük", .daily): return true
         default: return false
         }
+    }
+}
+
+// MARK: - Quota periods ("en dolu dönem")
+
+/// Bir sağlayıcının okunan tek bir dönemi: 5 saat, haftalık, aylık ya da model/model grubu kotası.
+struct QuotaPeriod: Equatable, Sendable {
+    /// Model veya grup adı ("Fable", "Claude/GPT"); saf zaman pencerelerinde nil.
+    let name: String?
+    let window: SubscriptionWindowType?
+    /// Kullanılan yüzde (0-100, yuvarlanmamış).
+    let usedPercent: Double
+    let resetsAt: Date?
+    /// Aboneliğin ana (seçili) dönemi mi.
+    let isPrimary: Bool
+
+    var percentage: Int { Int(min(max(usedPercent, 0), 100).rounded()) }
+    var ratio: Double { min(max(usedPercent / 100.0, 0.0), 1.0) }
+
+    var severity: UsageSeverity {
+        if ratio >= 0.90 { return .critical }
+        if ratio >= 0.70 { return .warning }
+        return .normal
+    }
+
+    /// Kısa etiket: "5 saat", "Haftalık", "Fable", "Claude/GPT haftalık".
+    var shortLabel: String {
+        switch (name, window) {
+        case let (name?, window?): return "\(name) \(QuotaPeriod.noun(window))"
+        case let (name?, nil): return name
+        case let (nil, window?): return AISubscription.friendlyMetricLabel(QuotaPeriod.noun(window))
+        case (nil, nil): return "Kota"
+        }
+    }
+
+    /// Cümle içi niteleme ("… <phrase> kotasında"): "5 saatlik", "Fable", "Claude/GPT haftalık".
+    var phrase: String {
+        switch (name, window) {
+        case let (name?, window?): return "\(name) \(QuotaPeriod.adjective(window))"
+        case let (name?, nil): return name
+        case let (nil, window?): return QuotaPeriod.adjective(window)
+        case (nil, nil): return "ana"
+        }
+    }
+
+    /// Bildirim anahtarında dönemi ayırt eden parça.
+    var keyComponent: String {
+        [name, window?.rawValue].compactMap { $0 }.joined(separator: "/")
+    }
+
+    static func adjective(_ window: SubscriptionWindowType) -> String {
+        switch window {
+        case .fiveHour: return "5 saatlik"
+        case .daily: return "günlük"
+        case .weekly: return "haftalık"
+        case .monthly: return "aylık"
+        case .creditBalance: return "kredi"
+        }
+    }
+
+    static func noun(_ window: SubscriptionWindowType) -> String {
+        switch window {
+        case .fiveHour: return "5 saat"
+        case .daily: return "günlük"
+        case .weekly: return "haftalık"
+        case .monthly: return "aylık"
+        case .creditBalance: return "kredi"
+        }
+    }
+}
+
+extension AISubscription {
+    /// Alt başlık etiketinin karşılık geldiği zaman penceresi ("5sa" → 5 saat); model/grup adlarında nil.
+    static func window(forMetricLabel raw: String) -> SubscriptionWindowType? {
+        switch raw.lowercased(with: Locale(identifier: "tr_TR")) {
+        case "5sa", "5 saat": return .fiveHour
+        case "gün", "günlük": return .daily
+        case "hft", "haftalık": return .weekly
+        case "ay", "aylık": return .monthly
+        default: return nil
+        }
+    }
+
+    /// Okunan tüm dönemler. Okunamayan kayıtta boştur; yenilenme zamanı geçmiş dönem %0 sayılır.
+    func quotaPeriods(now: Date = Date()) -> [QuotaPeriod] {
+        guard readStatus != .unavailable else { return [] }
+
+        func expired(_ reset: Date?) -> Bool {
+            guard dataSource == .localAuto, let reset else { return false }
+            return reset <= now
+        }
+
+        if let readings = displayedReadings, !readings.isEmpty {
+            return readings.map { reading in
+                let isExpired = expired(reading.resetsAt)
+                let window = reading.window ?? Self.window(forMetricLabel: reading.label)
+                let pureWindow = Self.window(forMetricLabel: reading.label) != nil
+                let baseName = reading.label.components(separatedBy: " · ").first ?? reading.label
+                return QuotaPeriod(
+                    name: pureWindow ? nil : baseName,
+                    window: window,
+                    usedPercent: isExpired ? 0 : reading.usedPercent,
+                    resetsAt: isExpired ? nil : reading.resetsAt,
+                    isPrimary: reading.isPrimary ?? false
+                )
+            }
+        }
+
+        // Eski kayıtlar, OpenCode ve manuel girişler: alt başlıktaki "etiket: %değer" çiftleri.
+        let primaryExpired = expired(resetsAt)
+        let primary = QuotaPeriod(
+            name: nil,
+            window: effectiveWindow,
+            usedPercent: primaryExpired ? 0 : usageRatio * 100.0,
+            resetsAt: primaryExpired ? nil : resetsAt,
+            isPrimary: true
+        )
+        let metrics = subQuotaMetrics
+        guard !metrics.isEmpty else { return [primary] }
+
+        var periods: [QuotaPeriod] = []
+        var hasPrimary = false
+        for metric in metrics {
+            let window = Self.window(forMetricLabel: metric.label)
+            if window == effectiveWindow, !hasPrimary {
+                hasPrimary = true
+                periods.append(primary)
+            } else {
+                periods.append(QuotaPeriod(
+                    name: window == nil ? metric.label : nil,
+                    window: window,
+                    usedPercent: Double(metric.percentage),
+                    resetsAt: nil,
+                    isPrimary: false
+                ))
+            }
+        }
+        if !hasPrimary { periods.insert(primary, at: 0) }
+        return periods
+    }
+
+    /// En dolu dönem; eşitlikte ana dönem, sonra en yakın yenilenme öne geçer.
+    func peakPeriod(now: Date = Date()) -> QuotaPeriod? {
+        quotaPeriods(now: now).max { lhs, rhs in
+            if lhs.percentage != rhs.percentage { return lhs.percentage < rhs.percentage }
+            if lhs.isPrimary != rhs.isPrimary { return !lhs.isPrimary }
+            switch (lhs.resetsAt, rhs.resetsAt) {
+            case let (l?, r?): return l > r
+            case (nil, _?): return true
+            default: return false
+            }
+        }
+    }
+
+    /// En dolu dönemin oranı (okunamayan kayıtta 0).
+    func peakRatio(now: Date = Date()) -> Double {
+        peakPeriod(now: now)?.ratio ?? 0
+    }
+
+    func peakSeverity(now: Date = Date()) -> UsageSeverity {
+        peakPeriod(now: now)?.severity ?? .normal
+    }
+
+    /// Menü çubuğu ipucu satırı: "Codex: %54 · 5 saat %90" (en dolu dönem ana dönemden farklıysa).
+    func tooltipLine(now: Date = Date()) -> String {
+        var line = "\(providerName): \(percentText)"
+        if let peak = peakPeriod(now: now), !peak.isPrimary, peak.percentage > usagePercentage {
+            line += " · \(peak.shortLabel) %\(peak.percentage)"
+        }
+        return line
+    }
+
+    /// Dar satırlar (panel, büyük widget) için kısa alt ölçüm özeti: en dolu önce, kısa pencere adı.
+    var compactMetricsSummary: String? {
+        let metrics = displayMetrics
+        guard !metrics.isEmpty else { return nil }
+        return metrics
+            .enumerated()
+            .sorted { lhs, rhs in
+                lhs.element.percentage != rhs.element.percentage
+                    ? lhs.element.percentage > rhs.element.percentage
+                    : lhs.offset < rhs.offset
+            }
+            .map { "\(Self.compactMetricLabel($0.element.label)) \(Self.percentText($0.element.percentage))" }
+            .joined(separator: " · ")
+    }
+
+    static func compactMetricLabel(_ label: String) -> String {
+        let parts = label.components(separatedBy: " · ")
+        guard parts.count == 2 else { return label }
+        let short: String
+        switch parts[1] {
+        case "5 saat": short = "5sa"
+        case "haftalık": short = "hft"
+        case "günlük": short = "gün"
+        case "aylık": short = "ay"
+        default: short = parts[1]
+        }
+        return "\(parts[0]) \(short)"
+    }
+}
+
+/// Özet kartı metinleri; en dolu dönemlere göre.
+enum UsageOverview {
+    static func headline(for active: [AISubscription], now: Date = Date()) -> String {
+        guard !active.isEmpty else { return "Takip edilen sağlayıcı yok" }
+        let critical = active.filter { $0.peakSeverity(now: now) == .critical }
+        let warning = active.filter { $0.peakSeverity(now: now) == .warning }
+        if critical.count == 1, let item = critical.first {
+            return "\(item.providerName) kotası dolmak üzere"
+        }
+        if critical.count > 1 {
+            return "\(critical.count) sağlayıcının kotası dolmak üzere"
+        }
+        if warning.count == 1, let item = warning.first {
+            return "\(item.providerName) sınırına yaklaşıyor"
+        }
+        if warning.count > 1 {
+            return "\(warning.count) sağlayıcı sınıra yaklaşıyor"
+        }
+        return "Tüm kotalar rahat"
+    }
+
+    /// En dolu dönemi taşıyan sağlayıcı ve o dönem.
+    static func peak(in active: [AISubscription], now: Date = Date()) -> (subscription: AISubscription, period: QuotaPeriod)? {
+        active
+            .compactMap { item in item.peakPeriod(now: now).map { (item, $0) } }
+            .max { $0.1.usedPercent < $1.1.usedPercent }
+    }
+
+    /// "En yüksek kullanım Codex 5 saatlik kotasında. 16 dk sonra yenilenir."
+    static func detail(peak: (subscription: AISubscription, period: QuotaPeriod)?, now: Date = Date()) -> String {
+        guard let peak else {
+            return "Araç çubuğundaki + düğmesiyle bir sağlayıcı ekleyin."
+        }
+        var sentence = "En yüksek kullanım \(peak.subscription.providerName) \(peak.period.phrase) kotasında."
+        if let reset = peak.period.resetsAt, reset > now,
+           let phrase = AISubscription.durationPhrase(until: reset, now: now) {
+            sentence += " \(phrase) sonra yenilenir."
+        }
+        return sentence
+    }
+
+    /// Tüm dönemler içinde en yakın gelecekteki yenilenme.
+    static func nextReset(in active: [AISubscription], now: Date = Date()) -> Date? {
+        active
+            .flatMap { $0.quotaPeriods(now: now) }
+            .compactMap(\.resetsAt)
+            .filter { $0 > now }
+            .min()
+    }
+}
+
+/// Dönem başına eşik bildirimi planı (her dönem ve yenilenme için en fazla bir bildirim).
+enum UsageAlertPlanner {
+    struct Alert: Equatable {
+        let key: String
+        let subscriptionID: UUID
+        let title: String
+        let body: String
+        let identifier: String
+    }
+
+    static func key(for item: AISubscription, period: QuotaPeriod) -> String {
+        let resetStamp = period.resetsAt.map { String(Int($0.timeIntervalSince1970 / 3600)) } ?? "na"
+        return "\(item.id.uuidString)|\(period.keyComponent)|\(resetStamp)"
+    }
+
+    /// Gönderilecek bildirimleri ve saklanacak anahtarları döndürür. Eşiğin altına düşen dönemin anahtarı
+    /// unutulur; böylece yenilenme zamanı bilinmeyen dönem de yeni pencerede yeniden bildirilir.
+    static func plan(
+        _ subscriptions: [AISubscription],
+        threshold: Int,
+        notified: Set<String>,
+        isEnabled: Bool,
+        now: Date = Date()
+    ) -> (alerts: [Alert], keep: Set<String>) {
+        var alerts: [Alert] = []
+        var valid = Set<String>()
+        var sent = notified
+        for item in subscriptions where item.isEnabled {
+            for period in item.quotaPeriods(now: now) where period.percentage >= threshold {
+                let key = key(for: item, period: period)
+                valid.insert(key)
+                guard isEnabled, !sent.contains(key) else { continue }
+                sent.insert(key)
+                let resetPart = period.resetsAt.flatMap { reset in
+                    AISubscription.durationPhrase(until: reset, now: now).map { " \($0) sonra yenilenir." }
+                } ?? ""
+                alerts.append(Alert(
+                    key: key,
+                    subscriptionID: item.id,
+                    title: "\(item.providerName) \(period.phrase) kotası %\(period.percentage) dolu",
+                    body: "Sınıra yaklaştınız.\(resetPart)",
+                    identifier: "usage-\(item.id.uuidString)-\(period.keyComponent)"
+                ))
+            }
+        }
+        return (alerts, sent.intersection(valid))
+    }
+}
+
+extension AISubscription {
+    /// "2 sa 14 dk", "3 g 4 sa"; geçmiş zaman için nil.
+    static func durationPhrase(until date: Date, now: Date) -> String? {
+        let interval = date.timeIntervalSince(now)
+        guard interval > 0 else { return nil }
+        let totalMinutes = max(Int(interval / 60), 1)
+        let days = totalMinutes / (60 * 24)
+        let hours = (totalMinutes % (60 * 24)) / 60
+        let minutes = totalMinutes % 60
+        if days > 0 { return hours > 0 ? "\(days) g \(hours) sa" : "\(days) g" }
+        if hours > 0 { return minutes > 0 ? "\(hours) sa \(minutes) dk" : "\(hours) sa" }
+        return "\(minutes) dk"
     }
 }

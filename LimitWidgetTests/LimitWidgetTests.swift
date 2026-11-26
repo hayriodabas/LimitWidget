@@ -681,6 +681,470 @@ final class LimitWidgetTests: XCTestCase {
         XCTAssertEqual(store.subscriptions.count, 4)
     }
 
+    // MARK: - Okuma durumu ve tazelik
+
+    // MARK: - En dolu dönem
+
+    private func codexCard(now: Date, fiveHour: Int, weekly: Int, fiveHourReset: Date, weeklyReset: Date, window: SubscriptionWindowType = .weekly) throws -> AISubscription {
+        let collector = LocalUsageCollector(homeDirectoryURL: makeTempDir(), allowLiveProbes: false)
+        let payload = """
+        {"id":2,"result":{"rateLimits":{"primary":{"usedPercent":\(fiveHour),"windowDurationMins":300,"resetsAt":\(Int(fiveHourReset.timeIntervalSince1970))},"secondary":{"usedPercent":\(weekly),"windowDurationMins":10080,"resetsAt":\(Int(weeklyReset.timeIntervalSince1970))},"planType":"plus"}}}
+        """
+        return try XCTUnwrap(collector.applyCodexAppServerData(Data(payload.utf8), to: percentCard(key: .codex, name: "Codex", window: window), now: now))
+    }
+
+    func testPeakPeriodPicksFullerSubPeriod() throws {
+        let now = Date(timeIntervalSince1970: 1_794_600_000)
+        let fiveHourReset = now.addingTimeInterval(16 * 60 + 30)
+        let codex = try codexCard(now: now, fiveHour: 90, weekly: 54, fiveHourReset: fiveHourReset, weeklyReset: now.addingTimeInterval(4 * 86400))
+
+        // Büyük rakam seçili ana dönem (haftalık) olarak kalır.
+        XCTAssertEqual(codex.usagePercentage, 54)
+        let peak = try XCTUnwrap(codex.peakPeriod(now: now))
+        XCTAssertEqual(peak.window, .fiveHour)
+        XCTAssertEqual(peak.percentage, 90)
+        XCTAssertFalse(peak.isPrimary)
+        XCTAssertEqual(try XCTUnwrap(peak.resetsAt).timeIntervalSince1970, fiveHourReset.timeIntervalSince1970, accuracy: 1)
+        XCTAssertEqual(codex.peakSeverity(now: now), .critical)
+        XCTAssertEqual(codex.tooltipLine(now: now), "Codex: %54 · 5 saat %90")
+
+        let opencode = AISubscription(providerKey: LocalProviderKey.opencode.rawValue, providerName: "OpenCode", subtitle: "5sa: %0 • Hft: %31 • Ay: %77 ($46.20/$60)", windowType: .monthly, usedAmount: 77, totalLimit: 100, dataSource: .localAuto)
+        let active = [opencode, codex]
+        let overviewPeak = try XCTUnwrap(UsageOverview.peak(in: active, now: now))
+        XCTAssertEqual(overviewPeak.subscription.providerName, "Codex")
+        XCTAssertEqual(UsageOverview.headline(for: active, now: now), "Codex kotası dolmak üzere")
+        XCTAssertEqual(UsageOverview.detail(peak: overviewPeak, now: now), "En yüksek kullanım Codex 5 saatlik kotasında. 16 dk sonra yenilenir.")
+        XCTAssertEqual(try XCTUnwrap(UsageOverview.nextReset(in: active, now: now)).timeIntervalSince1970, fiveHourReset.timeIntervalSince1970, accuracy: 1)
+        // Ana dönemi değiştirmeden (aylık) tooltip ek bilgi taşımaz.
+        XCTAssertEqual(opencode.tooltipLine(now: now), "OpenCode: %77")
+    }
+
+    func testOverviewTextsForSeverityModelAndAntigravityGroup() throws {
+        let now = Date(timeIntervalSince1970: 1_794_600_000)
+        let soon = now.addingTimeInterval(2 * 3600)
+        let week = now.addingTimeInterval(4 * 86400)
+
+        let warning = try codexCard(now: now, fiveHour: 75, weekly: 20, fiveHourReset: soon, weeklyReset: week)
+        XCTAssertEqual(UsageOverview.headline(for: [warning], now: now), "Codex sınırına yaklaşıyor")
+        let relaxed = try codexCard(now: now, fiveHour: 30, weekly: 20, fiveHourReset: soon, weeklyReset: week)
+        XCTAssertEqual(UsageOverview.headline(for: [relaxed], now: now), "Tüm kotalar rahat")
+        var secondCritical = try codexCard(now: now, fiveHour: 20, weekly: 95, fiveHourReset: soon, weeklyReset: week)
+        secondCritical.id = UUID()
+        let critical = try codexCard(now: now, fiveHour: 91, weekly: 10, fiveHourReset: soon, weeklyReset: week)
+        XCTAssertEqual(UsageOverview.headline(for: [critical, secondCritical], now: now), "2 sağlayıcının kotası dolmak üzere")
+        XCTAssertEqual(UsageOverview.headline(for: [], now: now), "Takip edilen sağlayıcı yok")
+
+        // Model bazlı kota (Claude Fable).
+        let collector = LocalUsageCollector(homeDirectoryURL: makeTempDir(), allowLiveProbes: false)
+        let claudePayload = """
+        {"type":"control_response","response":{"subtype":"success","response":{"rate_limits_available":true,"rate_limits":{"five_hour":null,"seven_day":{"utilization":40,"resets_at":"\(isoString(week))"},"model_scoped":[{"display_name":"Fable","utilization":95,"resets_at":"\(isoString(soon))"}]}}}}
+        """
+        let claude = try XCTUnwrap(collector.applyClaudeControlResponseData(Data(claudePayload.utf8), to: percentCard(key: .claudeCode, name: "Claude Code", window: .weekly), now: now))
+        XCTAssertEqual(claude.usagePercentage, 40)
+        let claudePeak = try XCTUnwrap(UsageOverview.peak(in: [claude], now: now))
+        XCTAssertEqual(claudePeak.period.name, "Fable")
+        XCTAssertEqual(UsageOverview.detail(peak: claudePeak, now: now), "En yüksek kullanım Claude Code Fable kotasında. 2 sa sonra yenilenir.")
+        XCTAssertEqual(UsageOverview.headline(for: [claude], now: now), "Claude Code kotası dolmak üzere")
+
+        // Antigravity grubu (haftalık Claude/GPT).
+        let claudeReset = now.addingTimeInterval(5 * 86400)
+        let agyPayload = """
+        {"quota":{"buckets":[
+          {"modelId":"claude-opus-5-5-high","remainingFraction":0.4224696,"resetTime":"\(isoString(claudeReset))"},
+          {"modelId":"gemini-3.8-flash-tiered","remainingFraction":1,"resetTime":"\(isoString(now.addingTimeInterval(5 * 3600)))"}
+        ]}}
+        """
+        let agy = try XCTUnwrap(collector.applyAntigravityQuotaData(Data(agyPayload.utf8), to: percentCard(key: .antigravity, name: "Antigravity", window: .fiveHour), now: now))
+        let agyPeak = try XCTUnwrap(UsageOverview.peak(in: [agy], now: now))
+        XCTAssertEqual(UsageOverview.detail(peak: agyPeak, now: now), "En yüksek kullanım Antigravity Claude/GPT haftalık kotasında. 5 g sonra yenilenir.")
+        XCTAssertEqual(UsageOverview.headline(for: [agy], now: now), "Tüm kotalar rahat")
+        // Dar satırda en dolu ölçüm önce ve kısa etiketle.
+        XCTAssertEqual(agy.compactMetricsSummary, "Claude/GPT hft %58 · Gemini 5sa %0")
+
+        // Yenilenme bilinmiyorsa cümle eklenmez.
+        let manual = AISubscription(providerName: "Özel", windowType: .monthly, usedAmount: 50, totalLimit: 100)
+        XCTAssertEqual(UsageOverview.detail(peak: UsageOverview.peak(in: [manual], now: now), now: now), "En yüksek kullanım Özel aylık kotasında.")
+    }
+
+    func testUnreadableAndExpiredPeriodsAreNotCounted() throws {
+        let now = Date(timeIntervalSince1970: 1_794_600_000)
+        let readAt = now.addingTimeInterval(-20 * 60)
+        let codex = try codexCard(now: readAt, fiveHour: 90, weekly: 54, fiveHourReset: readAt.addingTimeInterval(10 * 60), weeklyReset: now.addingTimeInterval(86400))
+        // 5 saatlik pencere 10 dk önce yenilendi: %0 sayılır, en dolu dönem haftalık.
+        let peak = try XCTUnwrap(codex.peakPeriod(now: now))
+        XCTAssertEqual(peak.window, .weekly)
+        XCTAssertEqual(peak.percentage, 54)
+        XCTAssertEqual(codex.quotaPeriods(now: now).first { $0.window == .fiveHour }?.percentage, 0)
+
+        let collector = LocalUsageCollector(homeDirectoryURL: makeTempDir(), allowLiveProbes: false)
+        let unavailable = collector.collectUsage(for: percentCard(key: .claudeCode, name: "Claude Code", window: .weekly), now: now)
+        XCTAssertEqual(unavailable.readStatus, .unavailable)
+        XCTAssertTrue(unavailable.quotaPeriods(now: now).isEmpty)
+        XCTAssertNil(unavailable.peakPeriod(now: now))
+        XCTAssertEqual(UsageOverview.peak(in: [unavailable, codex], now: now)?.subscription.providerName, "Codex")
+        XCTAssertEqual(UsageOverview.headline(for: [unavailable], now: now), "Tüm kotalar rahat")
+    }
+
+    func testAlertPlannerKeysPerPeriodAndDoesNotRepeat() throws {
+        let now = Date(timeIntervalSince1970: 1_794_600_000)
+        let codex = try codexCard(now: now, fiveHour: 90, weekly: 85, fiveHourReset: now.addingTimeInterval(3600), weeklyReset: now.addingTimeInterval(3 * 86400))
+
+        let first = UsageAlertPlanner.plan([codex], threshold: 80, notified: [], isEnabled: true, now: now)
+        XCTAssertEqual(first.alerts.count, 2)
+        XCTAssertEqual(Set(first.alerts.map(\.title)), ["Codex 5 saatlik kotası %90 dolu", "Codex haftalık kotası %85 dolu"])
+        XCTAssertEqual(Set(first.alerts.map(\.key)).count, 2)
+        XCTAssertTrue(first.alerts.allSatisfy { $0.key.hasPrefix(codex.id.uuidString) })
+        XCTAssertTrue(first.alerts.contains { $0.key.contains("|five_hour|") })
+        XCTAssertEqual(first.keep, Set(first.alerts.map(\.key)))
+
+        // Aynı dönem için ikinci kez bildirim yok.
+        let second = UsageAlertPlanner.plan([codex], threshold: 80, notified: first.keep, isEnabled: true, now: now)
+        XCTAssertTrue(second.alerts.isEmpty)
+        XCTAssertEqual(second.keep, first.keep)
+
+        // Yenilenme bilinmeyen dönem (alt başlıktan): tekrarlamaz; eşiğin altına düşünce unutulur ve yeniden bildirilebilir.
+        var legacy = AISubscription(providerKey: LocalProviderKey.opencode.rawValue, providerName: "OpenCode", subtitle: "5sa: %0 • Hft: %92 • Ay: %40", windowType: .monthly, usedAmount: 40, totalLimit: 100, dataSource: .localAuto)
+        let l1 = UsageAlertPlanner.plan([legacy], threshold: 80, notified: [], isEnabled: true, now: now)
+        XCTAssertEqual(l1.alerts.map(\.title), ["OpenCode haftalık kotası %92 dolu"])
+        XCTAssertTrue(try XCTUnwrap(l1.alerts.first).key.hasSuffix("|na"))
+        XCTAssertTrue(UsageAlertPlanner.plan([legacy], threshold: 80, notified: l1.keep, isEnabled: true, now: now).alerts.isEmpty)
+        legacy.subtitle = "5sa: %0 • Hft: %5 • Ay: %40"
+        let dropped = UsageAlertPlanner.plan([legacy], threshold: 80, notified: l1.keep, isEnabled: true, now: now)
+        XCTAssertTrue(dropped.keep.isEmpty)
+        legacy.subtitle = "5sa: %0 • Hft: %92 • Ay: %40"
+        XCTAssertEqual(UsageAlertPlanner.plan([legacy], threshold: 80, notified: dropped.keep, isEnabled: true, now: now).alerts.count, 1)
+
+        // Bildirim kapalıyken gönderilmez ve anahtar işaretlenmez.
+        let disabled = UsageAlertPlanner.plan([codex], threshold: 80, notified: [], isEnabled: false, now: now)
+        XCTAssertTrue(disabled.alerts.isEmpty)
+        XCTAssertTrue(disabled.keep.isEmpty)
+    }
+
+    func testLegacyJSONPeriodsFromSubtitle() throws {
+        let json = """
+        [{"id":"11111111-1111-1111-1111-111111111103","providerKey":"codex","providerName":"Codex","subtitle":"5sa: %90 • Haftalık: %54 (Plus)","iconName":"terminal","windowType":"weekly","usedAmount":54,"totalLimit":100,"unitLabel":"%","dataSource":"local_auto","isEnabled":true,"sortOrder":2,"lastUpdated":"2026-11-26T17:00:00Z"},
+         {"id":"11111111-1111-1111-1111-111111111104","providerKey":"opencode","providerName":"OpenCode","subtitle":"5sa: %0 • Hft: %31 • Ay: %77 ($46.20/$60)","iconName":"x","windowType":"five_hour","usedAmount":0,"totalLimit":100,"unitLabel":"%","dataSource":"local_auto","isEnabled":true,"sortOrder":3,"lastUpdated":"2026-11-26T17:00:00Z"}]
+        """
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let items = try decoder.decode([AISubscription].self, from: Data(json.utf8))
+        XCTAssertNil(items[0].displayedReadings)
+        let codexPeak = try XCTUnwrap(items[0].peakPeriod())
+        XCTAssertEqual(codexPeak.window, .fiveHour)
+        XCTAssertEqual(codexPeak.percentage, 90)
+        XCTAssertFalse(codexPeak.isPrimary)
+
+        // OpenCode ana dönemi 5 saatlik olsa da aylık %77 en dolu sayılır.
+        let openPeak = try XCTUnwrap(items[1].peakPeriod())
+        XCTAssertEqual(openPeak.window, .monthly)
+        XCTAssertEqual(openPeak.percentage, 77)
+        XCTAssertEqual(UsageOverview.detail(peak: UsageOverview.peak(in: [items[1]])), "En yüksek kullanım OpenCode aylık kotasında.")
+        XCTAssertEqual(items[1].tooltipLine(), "OpenCode: %0 · Aylık %77")
+    }
+
+    private func isoString(_ date: Date) -> String {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return formatter.string(from: date)
+    }
+
+    private func percentCard(
+        key: LocalProviderKey,
+        name: String,
+        window: SubscriptionWindowType
+    ) -> AISubscription {
+        AISubscription(
+            providerKey: key.rawValue,
+            providerName: name,
+            windowType: window,
+            usedAmount: 0,
+            totalLimit: 100,
+            unitLabel: "%",
+            dataSource: .localAuto
+        )
+    }
+
+    private func claudeControlPayload(weeklyUtilization: Int, resetsAt: Date) -> Data {
+        let reset = isoString(resetsAt)
+        let payload = """
+        {"type":"control_response","response":{"subtype":"success","request_id":"usage-1","response":{"rate_limits_available":true,"rate_limits":{"five_hour":null,"seven_day":{"utilization":\(weeklyUtilization),"resets_at":"\(reset)"}}}}}
+        """
+        return Data(payload.utf8)
+    }
+
+    private func writeClaudePlanHistory(home: URL, sampleAt: Date, weekly: Int) throws {
+        let dir = home.appendingPathComponent("Library/Application Support/Claude", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let ms = Int64((sampleAt.timeIntervalSince1970 * 1000.0).rounded())
+        let json = "{\"version\":2,\"samples\":[{\"t\":\(ms),\"org\":\"o\",\"u\":{\"sd\":\(weekly)}}]}"
+        try json.write(to: dir.appendingPathComponent("plan-usage-history.json"), atomically: true, encoding: .utf8)
+    }
+
+    func testFailedLiveKeepsLastGoodValueAndRejectsPreResetHistory() throws {
+        let home = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let now = Date(timeIntervalSince1970: 1_794_600_000)
+        let collector = LocalUsageCollector(homeDirectoryURL: home, allowLiveProbes: false)
+
+        let liveAt = now.addingTimeInterval(-600)
+        let data = claudeControlPayload(weeklyUtilization: 42, resetsAt: now.addingTimeInterval(4 * 86400))
+        let card = percentCard(key: .claudeCode, name: "Claude Code", window: .weekly)
+        let live = try XCTUnwrap(collector.applyClaudeControlResponseData(data, to: card, now: liveAt))
+        XCTAssertEqual(live.readStatus, .live)
+        XCTAssertEqual(live.lastLiveReadAt, liveAt)
+
+        // Örnek haftalık pencere başlangıcından (resets_at - 7 gün) önce.
+        try writeClaudePlanHistory(home: home, sampleAt: now.addingTimeInterval(-3 * 86400), weekly: 91)
+
+        let collected = collector.collectUsage(for: live, now: now)
+        XCTAssertEqual(collected.usedAmount, 42.0, accuracy: 0.001)
+        XCTAssertEqual(collected.readStatus, .stale)
+        XCTAssertEqual(collected.valueMeasuredAt, liveAt)
+        let note = try XCTUnwrap(collected.freshnessNote(relativeTo: now))
+        XCTAssertTrue(note.contains("Güncellenemedi"), note)
+        XCTAssertTrue(note.contains("10 dk önce"), note)
+    }
+
+    func testPlanHistoryAcceptedOnlyAfterWindowResetAndNewerThanLive() throws {
+        let home = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let now = Date(timeIntervalSince1970: 1_794_600_000)
+        let collector = LocalUsageCollector(homeDirectoryURL: home, allowLiveProbes: false)
+
+        let liveAt = now.addingTimeInterval(-2 * 86400)
+        let data = claudeControlPayload(weeklyUtilization: 80, resetsAt: now.addingTimeInterval(-86400))
+        let card = percentCard(key: .claudeCode, name: "Claude Code", window: .weekly)
+        let live = try XCTUnwrap(collector.applyClaudeControlResponseData(data, to: card, now: liveAt))
+
+        // (a) Canlı okumadan yeni ama pencere sıfırlanmasından önce: reddedilir, sıfırlanan pencere %0 görünür.
+        try writeClaudePlanHistory(home: home, sampleAt: now.addingTimeInterval(-1.5 * 86400), weekly: 77)
+        let rejected = collector.collectUsage(for: live, now: now)
+        XCTAssertEqual(rejected.readStatus, .stale)
+        XCTAssertEqual(rejected.usedAmount, 0.0, accuracy: 0.001)
+
+        // (b) Sıfırlanmadan sonra ve canlı okumadan yeni: kabul edilir.
+        let sampleAt = now.addingTimeInterval(-3600)
+        try writeClaudePlanHistory(home: home, sampleAt: sampleAt, weekly: 7)
+        let accepted = collector.collectUsage(for: live, now: now)
+        XCTAssertEqual(accepted.readStatus, .cached)
+        XCTAssertEqual(accepted.usedAmount, 7.0, accuracy: 0.001)
+        XCTAssertEqual(try XCTUnwrap(accepted.valueMeasuredAt).timeIntervalSince1970, sampleAt.timeIntervalSince1970, accuracy: 0.001)
+    }
+
+    func testNoReadableSourceShowsUnavailable() {
+        let home = makeTempDir()
+        let now = Date(timeIntervalSince1970: 1_794_600_000)
+        let collector = LocalUsageCollector(homeDirectoryURL: home, allowLiveProbes: false)
+        let card = percentCard(key: .claudeCode, name: "Claude Code", window: .weekly)
+
+        let collected = collector.collectUsage(for: card, now: now)
+        XCTAssertEqual(collected.readStatus, .unavailable)
+        XCTAssertEqual(collected.percentText, "—")
+        XCTAssertEqual(collected.freshnessNote(relativeTo: now), "Okunamadı")
+    }
+
+    func testCodexWindowsMappedByDurationNotOrder() {
+        let now = Date(timeIntervalSince1970: 1_794_600_000)
+        let weeklyReset = Int(now.addingTimeInterval(4 * 86400).timeIntervalSince1970)
+        let shortReset = Int(now.addingTimeInterval(3 * 3600).timeIntervalSince1970)
+        let collector = LocalUsageCollector(homeDirectoryURL: makeTempDir(), allowLiveProbes: false)
+
+        // Birincil pencere haftalık, ikincil 5 saatlik (ters sıra).
+        let payload = """
+        {"id":1,"result":{"userAgent":"LimitWidget"}}
+        {"id":2,"result":{"rateLimits":{"limitId":"codex","primary":{"usedPercent":70,"windowDurationMins":10080,"resetsAt":\(weeklyReset)},"secondary":{"usedPercent":20,"windowDurationMins":300,"resetsAt":\(shortReset)},"planType":"plus"}}}
+        """
+        let data = Data(payload.utf8)
+
+        let weekly = collector.applyCodexAppServerData(
+            data, to: percentCard(key: .codex, name: "Codex", window: .weekly), now: now)
+        XCTAssertEqual(weekly?.usedAmount ?? -1, 70.0, accuracy: 0.001)
+        XCTAssertEqual(weekly?.subtitle, "5sa: %20 • Haftalık: %70 (Plus)")
+
+        let fiveHour = collector.applyCodexAppServerData(
+            data, to: percentCard(key: .codex, name: "Codex 5sa", window: .fiveHour), now: now)
+        XCTAssertEqual(fiveHour?.usedAmount ?? -1, 20.0, accuracy: 0.001)
+        XCTAssertEqual(fiveHour?.subtitle, "5sa: %20 • Haftalık: %70 (Plus)")
+    }
+
+    func testCodexRolloutOlderThanLiveIsRejected() throws {
+        let home = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let now = Date(timeIntervalSince1970: 1_794_600_000)
+        let collector = LocalUsageCollector(homeDirectoryURL: home, allowLiveProbes: false)
+
+        let shortReset = Int(now.addingTimeInterval(3 * 3600).timeIntervalSince1970)
+        let weeklyReset = Int(now.addingTimeInterval(4 * 86400).timeIntervalSince1970)
+        let liveAt = now.addingTimeInterval(-120)
+        let payload = """
+        {"id":2,"result":{"rateLimits":{"limitId":"codex","primary":{"usedPercent":50,"windowDurationMins":300,"resetsAt":\(shortReset)},"secondary":{"usedPercent":60,"windowDurationMins":10080,"resetsAt":\(weeklyReset)},"planType":"plus"}}}
+        """
+        let card = percentCard(key: .codex, name: "Codex", window: .weekly)
+        let live = try XCTUnwrap(collector.applyCodexAppServerData(Data(payload.utf8), to: card, now: liveAt))
+        XCTAssertEqual(live.usedAmount, 60.0, accuracy: 0.001)
+
+        let sessionDir = home.appendingPathComponent(".codex/sessions/2026/11/26", isDirectory: true)
+        try FileManager.default.createDirectory(at: sessionDir, withIntermediateDirectories: true)
+        let rollout = sessionDir.appendingPathComponent("rollout-x.jsonl")
+        func writeRollout(timestamp: Date) throws {
+            let line = "{\"timestamp\":\"\(isoString(timestamp))\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"rate_limits\":{\"primary\":{\"used_percent\":13.0,\"window_minutes\":300,\"resets_at\":\(shortReset)},\"secondary\":{\"used_percent\":42.0,\"window_minutes\":10080,\"resets_at\":\(weeklyReset)}}}}\n"
+            try line.write(to: rollout, atomically: true, encoding: .utf8)
+        }
+
+        // Canlı okumadan eski rollout satırı reddedilir; son canlı değer korunur.
+        try writeRollout(timestamp: now.addingTimeInterval(-300))
+        let rejected = collector.collectUsage(for: live, now: now)
+        XCTAssertEqual(rejected.usedAmount, 60.0, accuracy: 0.001)
+        XCTAssertEqual(rejected.readStatus, .stale)
+
+        // Canlı okumadan yeni satır kabul edilir.
+        try writeRollout(timestamp: now.addingTimeInterval(-30))
+        let accepted = collector.collectUsage(for: live, now: now)
+        XCTAssertEqual(accepted.usedAmount, 42.0, accuracy: 0.001)
+        XCTAssertEqual(accepted.readStatus, .cached)
+    }
+
+    func testCodexFallbackShowsLivePlanNotModelName() throws {
+        let home = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let now = Date(timeIntervalSince1970: 1_794_600_000)
+        let collector = LocalUsageCollector(homeDirectoryURL: home, allowLiveProbes: false)
+
+        let shortReset = Int(now.addingTimeInterval(3 * 3600).timeIntervalSince1970)
+        let weeklyReset = Int(now.addingTimeInterval(4 * 86400).timeIntervalSince1970)
+        let codexDir = home.appendingPathComponent(".codex", isDirectory: true)
+        let sessionDir = codexDir.appendingPathComponent("sessions/2026/11/26", isDirectory: true)
+        try FileManager.default.createDirectory(at: sessionDir, withIntermediateDirectories: true)
+        let rollout = sessionDir.appendingPathComponent("rollout-y.jsonl")
+        let line = "{\"timestamp\":\"\(isoString(now.addingTimeInterval(-30)))\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"rate_limits\":{\"primary\":{\"used_percent\":13.0,\"window_minutes\":300,\"resets_at\":\(shortReset)},\"secondary\":{\"used_percent\":42.0,\"window_minutes\":10080,\"resets_at\":\(weeklyReset)}}}}\n"
+        try line.write(to: rollout, atomically: true, encoding: .utf8)
+
+        // Codex durum veritabanı rollout'u bir model adıyla eşler; bu ad gösterilmemeli.
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(codexDir.appendingPathComponent("state_5.sqlite").path, &db), SQLITE_OK)
+        let sql = "CREATE TABLE threads (rollout_path TEXT, model TEXT, updated_at INTEGER); INSERT INTO threads VALUES ('\(rollout.path)', 'gpt-6.2-sol', 1);"
+        XCTAssertEqual(sqlite3_exec(db, sql, nil, nil, nil), SQLITE_OK)
+        sqlite3_close(db)
+
+        // Canlı okuma hiç yoksa plan bilinmez: etiket yok.
+        let card = percentCard(key: .codex, name: "Codex", window: .weekly)
+        let noPlan = collector.collectUsage(for: card, now: now)
+        XCTAssertEqual(noPlan.readStatus, .cached)
+        XCTAssertEqual(noPlan.subtitle, "5sa: %13 • Haftalık: %42")
+        XCTAssertNil(noPlan.detailNote)
+        XCTAssertFalse(noPlan.secondaryLine.contains("gpt-6.2-sol"))
+
+        // Son canlı okumada plan "plus" idiyse yedek de "Plus" gösterir.
+        let payload = """
+        {"id":2,"result":{"rateLimits":{"primary":{"usedPercent":10,"windowDurationMins":300,"resetsAt":\(shortReset)},"secondary":{"usedPercent":40,"windowDurationMins":10080,"resetsAt":\(weeklyReset)},"planType":"plus"}}}
+        """
+        let live = try XCTUnwrap(collector.applyCodexAppServerData(Data(payload.utf8), to: card, now: now.addingTimeInterval(-120)))
+        let withPlan = collector.collectUsage(for: live, now: now)
+        XCTAssertEqual(withPlan.readStatus, .cached)
+        XCTAssertEqual(withPlan.usedAmount, 42.0, accuracy: 0.001)
+        XCTAssertEqual(withPlan.subtitle, "5sa: %13 • Haftalık: %42 (Plus)")
+        XCTAssertEqual(withPlan.detailNote, "Plus")
+        XCTAssertFalse(withPlan.secondaryLine.contains("gpt-6.2-sol"))
+    }
+
+    func testAntigravityModelBucketsWinOverSummary() throws {
+        let now = Date(timeIntervalSince1970: 1_794_600_000)
+        let claudeReset = now.addingTimeInterval(5 * 86400)
+        let geminiReset = now.addingTimeInterval(5 * 3600)
+        let collector = LocalUsageCollector(homeDirectoryURL: makeTempDir(), allowLiveProbes: false)
+
+        let payload = """
+        {"summary":{"groups":[{"displayName":"Claude and GPT models","buckets":[{"window":"weekly","remainingFraction":1},{"window":"5h","remainingFraction":1}]}]},
+         "quota":{"buckets":[
+          {"modelId":"claude-opus-5-5-high","remainingFraction":0.4224696,"resetTime":"\(isoString(claudeReset))"},
+          {"modelId":"gpt-oss-120b-medium","remainingFraction":0.4224696,"resetTime":"\(isoString(claudeReset))"},
+          {"modelId":"gemini-3.8-flash-tiered","remainingFraction":1,"resetTime":"\(isoString(geminiReset))"},
+          {"modelId":"tab_flash_lite_preview","remainingFraction":1}
+         ]}}
+        """
+        let card = percentCard(key: .antigravity, name: "Antigravity 5sa", window: .fiveHour)
+        let updated = try XCTUnwrap(collector.applyAntigravityQuotaData(Data(payload.utf8), to: card, now: now))
+        XCTAssertEqual(updated.usedAmount, 57.75, accuracy: 0.01)
+        XCTAssertEqual(updated.subtitle, "Gemini · 5 saat: %0 • Claude/GPT · haftalık: %58")
+        XCTAssertEqual(try XCTUnwrap(updated.resetsAt).timeIntervalSince1970, claudeReset.timeIntervalSince1970, accuracy: 1.0)
+
+        // Ana değer haftalık Claude/GPT kotasından geliyor: etiket kayıtlı 5 saatlik döneme değil okunan pencereye dayanır.
+        XCTAssertEqual(updated.windowType, .fiveHour)
+        XCTAssertEqual(updated.displayWindow, .weekly)
+        XCTAssertEqual(updated.quotaKindLabel, "Haftalık kota")
+        XCTAssertTrue(updated.secondaryLine.hasPrefix("Haftalık kota"), updated.secondaryLine)
+        XCTAssertEqual(updated.subQuotaMetrics.map(\.label), ["Gemini · 5 saat", "Claude/GPT · haftalık"])
+        XCTAssertEqual(updated.subQuotaMetrics.map(\.percentage), [0, 58])
+        XCTAssertEqual(updated.metricsSummary, "Gemini · 5 saat %0 · Claude/GPT · haftalık %58")
+
+        // JSON'a yazılıp okununca pencere korunur.
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let decoded = try decoder.decode(AISubscription.self, from: encoder.encode(updated))
+        XCTAssertEqual(decoded.displayWindow, .weekly)
+
+        // Gemini daha doluysa ana değer 5 saatlik pencereden gelir.
+        let geminiHeavy = payload.replacingOccurrences(
+            of: "\"modelId\":\"gemini-3.8-flash-tiered\",\"remainingFraction\":1",
+            with: "\"modelId\":\"gemini-3.8-flash-tiered\",\"remainingFraction\":0.1"
+        )
+        let gemini = try XCTUnwrap(collector.applyAntigravityQuotaData(Data(geminiHeavy.utf8), to: card, now: now))
+        XCTAssertEqual(gemini.usedAmount, 90.0, accuracy: 0.01)
+        XCTAssertEqual(gemini.displayWindow, .fiveHour)
+        XCTAssertEqual(gemini.quotaKindLabel, "5 saatlik kota")
+        XCTAssertEqual(try XCTUnwrap(gemini.resetsAt).timeIntervalSince1970, geminiReset.timeIntervalSince1970, accuracy: 1.0)
+    }
+
+    func testReadStatusFieldsRoundTripAndLegacyDecode() throws {
+        let now = Date(timeIntervalSince1970: 1_794_600_000)
+        var subscription = AISubscription(
+            providerKey: LocalProviderKey.claudeCode.rawValue,
+            providerName: "Claude Code",
+            windowType: .weekly,
+            usedAmount: 42,
+            totalLimit: 100,
+            unitLabel: "%",
+            dataSource: .localAuto,
+            lastUpdated: now
+        )
+        subscription.readStatus = .stale
+        subscription.lastLiveReadAt = now.addingTimeInterval(-600)
+        subscription.valueMeasuredAt = now.addingTimeInterval(-600)
+        subscription.liveSnapshot = LiveQuotaSnapshot(
+            readAt: now.addingTimeInterval(-600),
+            readings: [
+                QuotaReading(label: "5sa", usedPercent: 0, resetsAt: nil, window: .fiveHour),
+                QuotaReading(label: "Haftalık", usedPercent: 42, resetsAt: now.addingTimeInterval(86400), window: .weekly)
+            ],
+            note: "Not",
+            primaryRule: .matchWindow
+        )
+
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+
+        let decoded = try decoder.decode(AISubscription.self, from: encoder.encode(subscription))
+        XCTAssertEqual(decoded, subscription)
+        XCTAssertEqual(decoded.readStatus, .stale)
+        XCTAssertEqual(decoded.lastLiveReadAt, subscription.lastLiveReadAt)
+        XCTAssertEqual(decoded.valueMeasuredAt, subscription.valueMeasuredAt)
+        XCTAssertEqual(decoded.liveSnapshot, subscription.liveSnapshot)
+
+        let legacy = """
+        {"id":"\(UUID().uuidString)","providerName":"Eski Kart","usedAmount":10,"totalLimit":100}
+        """
+        let old = try decoder.decode(AISubscription.self, from: Data(legacy.utf8))
+        XCTAssertNil(old.readStatus)
+        XCTAssertNil(old.lastLiveReadAt)
+        XCTAssertNil(old.valueMeasuredAt)
+        XCTAssertNil(old.liveSnapshot)
+        XCTAssertNil(old.freshnessNote(relativeTo: now))
+    }
+
     private func makeTempDir() -> URL {
         FileManager.default.temporaryDirectory
             .appendingPathComponent("LimitWidgetTests-\(UUID().uuidString)", isDirectory: true)

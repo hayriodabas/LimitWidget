@@ -231,19 +231,19 @@ final class SubscriptionStore {
             .sorted { $0.sortOrder < $1.sortOrder }
     }
 
-    /// En yüksek aktif doluluk yüzdesi (menü çubuğu rozeti için).
+    /// Tüm okunan dönemler içinde en yüksek doluluk yüzdesi (menü çubuğu rozeti için).
     var highestUsagePercentage: Int {
-        activeSubscriptions.map(\.usagePercentage).max() ?? 0
+        activeSubscriptions.compactMap { $0.peakPeriod()?.percentage }.max() ?? 0
     }
 
-    /// Kritik (%90+) abonelik sayısı.
+    /// En dolu dönemi kritik (%90+) olan abonelik sayısı.
     var criticalCount: Int {
-        activeSubscriptions.filter { $0.severity == .critical }.count
+        activeSubscriptions.filter { $0.peakSeverity() == .critical }.count
     }
 
-    /// Uyarı (%70-%89) abonelik sayısı.
+    /// En dolu dönemi uyarı (%70-%89) seviyesindeki abonelik sayısı.
     var warningCount: Int {
-        activeSubscriptions.filter { $0.severity == .warning }.count
+        activeSubscriptions.filter { $0.peakSeverity() == .warning }.count
     }
 
     /// Ortalama doluluk yüzdesi.
@@ -265,7 +265,9 @@ final class SubscriptionStore {
     }
 
     /// Ana iş parçacığını kilitlemeden arka planda yerel kullanım verilerini yeniler.
-    func syncLocalUsageAsync(now: Date = Date()) async {
+    /// `force` false ise (otomatik tur) ağır CLI sorguları sağlayıcı başına en kısa aralıkla sınırlanır;
+    /// kullanıcının başlattığı yenilemeler varsayılan olarak her kaynağı yeniden okur.
+    func syncLocalUsageAsync(now: Date = Date(), force: Bool = true) async {
         guard !isSyncing else {
             needsResync = true
             return
@@ -276,7 +278,7 @@ final class SubscriptionStore {
         let snapshot = subscriptions
         let collector = self.collector
         let refreshed = await Task.detached(priority: .utility) {
-            collector.refresh(snapshot, now: now)
+            collector.refresh(snapshot, now: now, force: force)
         }.value
 
         let refreshedByID = Dictionary(uniqueKeysWithValues: refreshed.map { ($0.id, $0) })
@@ -302,6 +304,12 @@ final class SubscriptionStore {
             merged.resetDescription = measured.resetDescription
             merged.subtitle = measured.subtitle
             merged.lastUpdated = measured.lastUpdated
+            merged.readStatus = measured.readStatus
+            merged.lastLiveReadAt = measured.lastLiveReadAt
+            merged.valueMeasuredAt = measured.valueMeasuredAt
+            merged.liveSnapshot = measured.liveSnapshot
+            merged.displayWindow = measured.displayWindow
+            merged.displayedReadings = measured.displayedReadings
             subscriptions[index] = merged
         }
         persist()
@@ -318,11 +326,11 @@ final class SubscriptionStore {
         autoSyncTask?.cancel()
         autoSyncTask = Task { [weak self] in
             guard let self else { return }
-            await self.syncLocalUsageAsync()
+            await self.syncLocalUsageAsync(force: true)
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(interval))
                 guard !Task.isCancelled else { break }
-                await self.syncLocalUsageAsync()
+                await self.syncLocalUsageAsync(force: false)
             }
         }
     }
@@ -368,9 +376,9 @@ final class SubscriptionStore {
         subscriptions.sorted { $0.sortOrder < $1.sortOrder }
     }
 
-    /// En yüksek doluluktaki etkin abonelik.
+    /// En dolu dönemi taşıyan etkin abonelik (tüm dönemler sayılır).
     var peakSubscription: AISubscription? {
-        activeSubscriptions.max { $0.usageRatio < $1.usageRatio }
+        UsageOverview.peak(in: activeSubscriptions)?.subscription
     }
 
     /// Yenilenmesi en yakın olan etkin abonelik.
