@@ -303,17 +303,6 @@ struct LocalUsageCollector: Sendable {
         return updated
     }
 
-    /// Alt ölçüm etiketindeki kısa pencere adı.
-    static func readingWindowSuffix(_ window: SubscriptionWindowType) -> String {
-        switch window {
-        case .fiveHour: return "5 saat"
-        case .daily: return "günlük"
-        case .weekly: return "haftalık"
-        case .monthly: return "aylık"
-        case .creditBalance: return "kredi"
-        }
-    }
-
     private static func idleWindowText(_ window: SubscriptionWindowType) -> String {
         switch window {
         case .fiveHour: return "5 saatlik pencere"
@@ -626,7 +615,7 @@ struct LocalUsageCollector: Sendable {
             now: now,
             force: force,
             probe: fetchAntigravityLiveQuotaData,
-            parse: { data, readAt in parseAntigravityQuota(data, readAt: readAt) },
+            parse: parseAntigravityQuota,
             fallback: { _, _ in nil },
             legacyFallback: collectAntigravityLocalFallback
         )
@@ -644,236 +633,93 @@ struct LocalUsageCollector: Sendable {
         return updated
     }
 
-    /// Cloud Code `retrieveUserQuota` model kovalarını Gemini ve Claude/GPT gruplarına ayırır.
-    /// Model başına `remainingFraction`, Antigravity uygulamasının model listesinde gösterdiği değerle aynıdır;
-    /// `retrieveUserQuotaSummary` grupları yalnız model kovası yoksa kullanılır (gözlemde bu özet %100 kalan
-    /// gösterirken model kovaları %42 kalan gösteriyordu).
+    /// Yalnızca "agy usage --json" çıktısındaki kota alanlarını okur.
+    private struct AgyUsage: Decodable {
+        let status: String
+        let command: Command
+
+        struct Command: Decodable {
+            let name: String
+            let data: Usage
+        }
+
+        struct Usage: Decodable {
+            let groups: [Group]
+        }
+
+        struct Group: Decodable {
+            let name: String
+            let buckets: [Bucket]
+        }
+
+        struct Bucket: Decodable {
+            let id: String?
+            let window: String?
+            let remainingFraction: Double?
+            let resetTime: String?
+        }
+    }
+
     func parseAntigravityQuota(_ data: Data, readAt: Date) -> LiveQuotaSnapshot? {
-        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            return nil
-        }
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        guard let result = try? decoder.decode(AgyUsage.self, from: data),
+              result.status == "SUCCESS", result.command.name == "usage" else { return nil }
 
-        let isoWithFractional = makeISOFormatter(fractionalSeconds: true)
-        let isoBasic = makeISOFormatter(fractionalSeconds: false)
-        func date(_ raw: Any?) -> Date? {
-            (raw as? String).flatMap { parseISODate($0, fractional: isoWithFractional, basic: isoBasic) }
-        }
-
-        struct Group {
-            var used: Double?
-            var reset: Date?
-
-            mutating func offer(used candidate: Double, reset candidateReset: Date?) {
-                if let current = used, candidate <= current {
-                    if candidate == current, reset == nil { reset = candidateReset }
-                    return
-                }
-                used = candidate
-                reset = candidateReset
-            }
-        }
-
-        var gemini = Group()
-        var claudeGpt = Group()
-
-        if let quota = root["quota"] as? [String: Any],
-           let buckets = quota["buckets"] as? [[String: Any]] {
-            for bucket in buckets {
-                guard let modelID = (bucket["modelId"] as? String)?.lowercased(),
-                      !modelID.hasPrefix("chat_"), !modelID.hasPrefix("tab_"),
-                      let remaining = doubleValueIfPresent(bucket["remainingFraction"]) else {
+        let fractional = makeISOFormatter(fractionalSeconds: true)
+        let basic = makeISOFormatter(fractionalSeconds: false)
+        var readings: [QuotaReading] = []
+        for group in result.command.data.groups {
+            let name = group.name.lowercased()
+            for bucket in group.buckets {
+                guard let remaining = bucket.remainingFraction, (0...1).contains(remaining) else { continue }
+                let model: String
+                if bucket.id?.hasPrefix("gemini-") == true || name.contains("gemini") {
+                    model = "Gemini"
+                } else if bucket.id?.hasPrefix("3p-") == true || name.contains("claude") || name.contains("gpt") {
+                    model = "Claude/GPT"
+                } else {
                     continue
                 }
-                let usedPct = max(0.0, min(100.0, (1.0 - remaining) * 100.0))
-                if modelID.contains("gemini") {
-                    gemini.offer(used: usedPct, reset: date(bucket["resetTime"]))
-                } else if modelID.contains("claude") || modelID.contains("gpt") {
-                    claudeGpt.offer(used: usedPct, reset: date(bucket["resetTime"]))
+
+                // Haftalık kotanın bitmesine beş saat kalmış olsa bile dönem haftalıktır.
+                let window: SubscriptionWindowType
+                switch bucket.window {
+                case "weekly": window = .weekly
+                case "5h": window = .fiveHour
+                default: continue
                 }
+                let reset = bucket.resetTime.flatMap { parseISODate($0, fractional: fractional, basic: basic) }
+                let label = "\(model) · \(QuotaPeriod.noun(window))"
+                readings.append(QuotaReading(label: label, usedPercent: (1 - remaining) * 100,
+                                             resetsAt: reset, window: window))
             }
         }
-
-        if claudeGpt.used == nil,
-           let summary = root["summary"] as? [String: Any],
-           let groups = summary["groups"] as? [[String: Any]] {
-            for group in groups {
-                let name = ((group["displayName"] as? String) ?? "").lowercased()
-                guard name.contains("claude") || name.contains("gpt") else { continue }
-                for bucket in group["buckets"] as? [[String: Any]] ?? [] {
-                    guard let remaining = doubleValueIfPresent(bucket["remainingFraction"]) else { continue }
-                    let usedPct = max(0.0, min(100.0, (1.0 - remaining) * 100.0))
-                    claudeGpt.offer(used: usedPct, reset: date(bucket["resetTime"]))
-                }
-            }
-        }
-
-        guard gemini.used != nil || claudeGpt.used != nil else {
-            return nil
-        }
-
-        // Pencere, yenilenmeye kalan süreden çıkarılır: ≤ 6 saat → 5 saatlik, > 1 gün → haftalık.
-        // (Gözlem: Gemini modelleri 5 saatte, Claude/GPT modelleri haftada bir yenileniyor.)
-        func window(for reset: Date?) -> SubscriptionWindowType? {
-            guard let reset else { return nil }
-            let remaining = reset.timeIntervalSince(readAt)
-            if remaining <= 6 * 3600 { return .fiveHour }
-            if remaining > 24 * 3600 { return .weekly }
-            return nil
-        }
-
-        let geminiWindow = window(for: gemini.reset)
-        let claudeGptWindow = window(for: claudeGpt.reset)
-        // Gruplar farklı pencerelerdeyse etikete pencere eklenir ("Gemini · 5 saat"); aynıysa satır başlığı yeterlidir.
-        let windowsDiffer = geminiWindow != nil && claudeGptWindow != nil && geminiWindow != claudeGptWindow
-        func label(_ name: String, _ window: SubscriptionWindowType?) -> String {
-            guard windowsDiffer, let window else { return name }
-            return "\(name) · \(Self.readingWindowSuffix(window))"
-        }
-
-        var readings: [QuotaReading] = []
-        if let used = gemini.used {
-            readings.append(QuotaReading(label: label("Gemini", geminiWindow), usedPercent: used,
-                                         resetsAt: gemini.reset, window: geminiWindow))
-        }
-        if let used = claudeGpt.used {
-            readings.append(QuotaReading(label: label("Claude/GPT", claudeGptWindow), usedPercent: used,
-                                         resetsAt: claudeGpt.reset, window: claudeGptWindow))
-        }
+        guard !readings.isEmpty else { return nil }
         return LiveQuotaSnapshot(readAt: readAt, readings: readings, note: nil, primaryRule: .maximum)
     }
 
     private func fetchAntigravityLiveQuotaData() -> ProbeAttempt {
-        let omniRouteDir = homeDirectoryURL.appendingPathComponent(".omniroute", isDirectory: true)
-        let dbURL = omniRouteDir.appendingPathComponent("storage.sqlite")
-        let envURL = omniRouteDir.appendingPathComponent(".env")
-        let serverJSCandidates = [
-            homeDirectoryURL.appendingPathComponent(".npm-global/lib/node_modules/omniroute/dist/open-sse/mcp-server/server.js").path,
-            "/opt/homebrew/lib/node_modules/omniroute/dist/open-sse/mcp-server/server.js",
-            "/usr/local/lib/node_modules/omniroute/dist/open-sse/mcp-server/server.js"
+        let candidates = [
+            homeDirectoryURL.appendingPathComponent(".local/bin/agy").path,
+            homeDirectoryURL.appendingPathComponent("homebrew/bin/agy").path,
+            "/opt/homebrew/bin/agy",
+            "/usr/local/bin/agy"
         ]
-        guard let serverJSPath = serverJSCandidates.first(where: { FileManager.default.fileExists(atPath: $0) }),
-              FileManager.default.fileExists(atPath: dbURL.path),
-              FileManager.default.fileExists(atPath: envURL.path) else {
-            return .failed("OmniRoute kurulu değil")
+        guard let executable = resolveExecutable(candidates: candidates) else {
+            return .failed("Antigravity CLI (agy) bulunamadı")
         }
-
-        let nodeCandidates = [
-            "/usr/local/bin/node",
-            homeDirectoryURL.appendingPathComponent(".local/bin/node").path,
-            homeDirectoryURL.appendingPathComponent(".hermes/node/bin/node").path,
-            homeDirectoryURL.appendingPathComponent("homebrew/bin/node").path,
-            "/opt/homebrew/bin/node"
-        ]
-        guard let nodeURL = resolveExecutable(candidates: nodeCandidates) else {
-            return .failed("node bulunamadı")
-        }
-
-        let jsScript = """
-        import fs from "fs";
-        import path from "path";
-        import crypto from "crypto";
-        import { DatabaseSync } from "node:sqlite";
-
-        const home = process.env.LIMITWIDGET_HOME || process.env.HOME;
-        const serverPath = process.env.OMNIROUTE_SERVER_JS;
-        const srv = fs.readFileSync(serverPath, "utf8");
-        const edIdx = srv.indexOf("EMBEDDED_DEFAULTS = {");
-        if (edIdx === -1) process.exit(2);
-        const edSlice = srv.slice(edIdx, edIdx + 8000);
-        const mask = "omniroute-public-v1";
-        function extractArr(name) {
-          const m = edSlice.match(new RegExp(name + ":\\\\s*\\\\[([0-9,\\\\s]+)\\\\]"));
-          if (!m) return null;
-          const bytes = m[1].split(",").map(s => parseInt(s.trim(), 10)).filter(n => !Number.isNaN(n));
-          return Buffer.from(bytes.map((b, i) => b ^ mask.charCodeAt(i % mask.length))).toString("utf8");
-        }
-        const cid = extractArr("antigravity_id");
-        const csec = extractArr("antigravity_alt");
-        if (!cid || !csec) process.exit(2);
-
-        let secret = null;
-        for (const line of fs.readFileSync(path.join(home, ".omniroute", ".env"), "utf8").split("\\n")) {
-          if (line.trim().startsWith("STORAGE_ENCRYPTION_KEY=")) {
-            secret = line.trim().split("=", 2)[1].replace(/^["'](.*)["']$/, "$1");
-          }
-        }
-        if (!secret) process.exit(3);
-        const key = crypto.scryptSync(secret, "omniroute-field-encryption-v1", 32);
-        function dec(v) {
-          if (!v || !v.startsWith("enc:v1:")) return v;
-          const [ivHex, encHex, tagHex] = v.slice(7).split(":");
-          const d = crypto.createDecipheriv("aes-256-gcm", key, Buffer.from(ivHex, "hex"));
-          d.setAuthTag(Buffer.from(tagHex, "hex"));
-          return d.update(encHex, "hex", "utf8") + d.final("utf8");
-        }
-
-        const db = new DatabaseSync(path.join(home, ".omniroute", "storage.sqlite"), { readOnly: true });
-        const row = db.prepare(
-          "SELECT provider, refresh_token, project_id FROM provider_connections WHERE provider IN ('antigravity', 'agy') AND is_active = 1 AND refresh_token IS NOT NULL ORDER BY CASE WHEN provider = 'antigravity' THEN 0 ELSE 1 END LIMIT 1"
-        ).get();
-        if (!row) process.exit(4);
-        const rt = dec(row.refresh_token);
-        if (!rt) process.exit(4);
-
-        const tokRes = await fetch("https://oauth2.googleapis.com/token", {
-          method: "POST",
-          headers: { "Content-Type": "application/x-www-form-urlencoded" },
-          body: new URLSearchParams({
-            client_id: cid,
-            client_secret: csec,
-            refresh_token: rt,
-            grant_type: "refresh_token"
-          }),
-          signal: AbortSignal.timeout(9000)
-        });
-        if (!tokRes.ok) process.exit(5);
-        const tokData = await tokRes.json();
-        const accessToken = tokData.access_token;
-        if (!accessToken) process.exit(5);
-
-        async function postQuota(endpoint) {
-          const res = await fetch(`https://daily-cloudcode-pa.googleapis.com/v1internal:${endpoint}`, {
-            method: "POST",
-            headers: {
-              "Authorization": `Bearer ${accessToken}`,
-              "Content-Type": "application/json",
-              "User-Agent": "antigravity/1.104.0 (darwin; arm64)"
-            },
-            body: JSON.stringify(row.project_id ? { project: row.project_id } : {}),
-            signal: AbortSignal.timeout(9000)
-          });
-          return res.ok ? await res.json() : null;
-        }
-
-        const [summary, quota] = await Promise.all([
-          postQuota("retrieveUserQuotaSummary"),
-          postQuota("retrieveUserQuota")
-        ]);
-        if (!summary && !quota) process.exit(6);
-        process.stdout.write(JSON.stringify({ summary, quota }) + "\\n");
-        """
 
         let result = runOneShotProcess(
-            executable: nodeURL,
-            arguments: ["--no-warnings", "--input-type=module", "-e", jsScript],
+            executable: executable,
+            arguments: ["usage", "--json"],
             stdinString: nil,
-            extraEnv: [
-                "LIMITWIDGET_HOME": homeDirectoryURL.path,
-                "OMNIROUTE_SERVER_JS": serverJSPath
-            ],
-            timeout: 20.0
+            timeout: 15
         )
-        if let data = result.data, result.exitCode == 0 {
-            return .success(data)
+        guard result.failure == nil, result.exitCode == 0, let data = result.data else {
+            return .failed(result.failure ?? "agy usage başarısız")
         }
-        switch result.exitCode {
-        case 2: return .failed("OmniRoute istemci bilgisi okunamadı")
-        case 3: return .failed("OmniRoute anahtarı yok")
-        case 4: return .failed("OmniRoute'ta etkin Antigravity hesabı yok")
-        case 5: return .failed("Google oturumu yenilenemedi")
-        case 6: return .failed("kota uç noktaları yanıt vermedi")
-        default: return .failed(result.failure ?? "node çıkış \(result.exitCode.map(String.init) ?? "?")")
-        }
+        return .success(data)
     }
 
     private func collectAntigravityLocalFallback(_ subscription: AISubscription, now: Date) -> AISubscription {
@@ -1393,7 +1239,7 @@ struct LocalUsageCollector: Sendable {
         return nil
     }
 
-    private func enrichedEnvironment(extra: [String: String] = [:]) -> [String: String] {
+    private func enrichedEnvironment() -> [String: String] {
         var env = ProcessInfo.processInfo.environment
         let pathEntries = [
             homeDirectoryURL.appendingPathComponent(".local/bin").path,
@@ -1421,10 +1267,6 @@ struct LocalUsageCollector: Sendable {
         env["DISABLE_TELEMETRY"] = "1"
         env["DISABLE_ERROR_REPORTING"] = "1"
         env["DISABLE_AUTOUPDATER"] = "1"
-        env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"
-        for (k, v) in extra {
-            env[k] = v
-        }
         return env
     }
 
@@ -1441,14 +1283,13 @@ struct LocalUsageCollector: Sendable {
         executable: URL,
         arguments: [String],
         stdinString: String?,
-        extraEnv: [String: String] = [:],
         timeout: TimeInterval,
         completionMarker: String? = nil
     ) -> ProcessOutput {
         let process = Process()
         process.executableURL = executable
         process.arguments = arguments
-        process.environment = enrichedEnvironment(extra: extraEnv)
+        process.environment = enrichedEnvironment()
 
         let stdoutPipe = Pipe()
         process.standardOutput = stdoutPipe
@@ -1457,6 +1298,8 @@ struct LocalUsageCollector: Sendable {
         let stdinPipe = Pipe()
         process.standardInput = stdinPipe
 
+        let exited = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in exited.signal() }
         let buffer = LockedProcessBuffer(marker: completionMarker.map { Data($0.utf8) })
         let semaphore = DispatchSemaphore(value: 0)
         let stdoutHandle = stdoutPipe.fileHandleForReading
@@ -1481,8 +1324,13 @@ struct LocalUsageCollector: Sendable {
         }
         try? stdinPipe.fileHandleForWriting.close()
 
-        let waitResult = semaphore.wait(timeout: .now() + timeout)
+        let deadline = DispatchTime.now() + timeout
+        var waitResult = semaphore.wait(timeout: deadline)
         stdoutHandle.readabilityHandler = nil
+        // agy önce stdout'u kapatabilir. Normal çıkış kodunu aynı süre sınırı içinde bekle.
+        if completionMarker == nil, waitResult == .success {
+            waitResult = exited.wait(timeout: deadline)
+        }
         if process.isRunning {
             process.terminate()
         }

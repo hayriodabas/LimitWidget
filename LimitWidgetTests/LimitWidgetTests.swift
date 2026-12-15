@@ -471,26 +471,14 @@ final class LimitWidgetTests: XCTestCase {
         let collector = LocalUsageCollector(homeDirectoryURL: makeTempDir(), allowLiveProbes: false)
 
         let payload = """
-        {
-          "summary": {
-            "groups": [
-              {
-                "displayName": "Claude and GPT models",
-                "buckets": [
-                  {"window": "weekly", "remainingFraction": 1, "resetTime": "2026-11-20T20:30:44Z"},
-                  {"window": "5h", "remainingFraction": 1, "resetTime": "2026-11-14T01:30:44Z"}
-                ]
-              }
-            ]
-          },
-          "quota": {
-            "buckets": [
-              {"modelId": "claude-opus-5-5-high", "remainingFraction": 1, "resetTime": "2026-11-14T01:30:44Z"},
-              {"modelId": "gemini-3.8-flash-tiered", "remainingFraction": 0.89514667, "resetTime": "2026-11-14T00:46:17Z"},
-              {"modelId": "tab_flash_lite_preview", "remainingFraction": 0.2}
-            ]
-          }
-        }
+        {"status":"SUCCESS","usage":{},"command":{"name":"usage","data":{"groups":[
+          {"name":"Gemini Models","buckets":[
+            {"id":"gemini-weekly","window":"weekly","remaining_fraction":0.94,"reset_time":"2026-11-20T20:30:44Z"},
+            {"id":"gemini-5h","window":"5h","remaining_fraction":0.89514667,"reset_time":"2026-11-14T00:46:17Z"}]},
+          {"name":"Claude and GPT models","buckets":[
+            {"id":"3p-weekly","window":"weekly","remaining_fraction":1,"reset_time":"2026-11-20T20:30:44Z"},
+            {"id":"3p-5h","window":"5h","remaining_fraction":1}]}
+        ]}}}
         """
         let data = Data(payload.utf8)
 
@@ -507,7 +495,12 @@ final class LimitWidgetTests: XCTestCase {
         XCTAssertNotNil(updated)
         XCTAssertEqual(updated?.usedAmount ?? -1, 10.49, accuracy: 0.01)
         XCTAssertEqual(updated?.totalLimit ?? -1, 100.0, accuracy: 0.001)
-        XCTAssertEqual(updated?.subtitle, "Gemini: %10 • Claude/GPT: %0")
+        let periods = updated?.quotaPeriods(now: now) ?? []
+        XCTAssertEqual(periods.map(\.shortLabel), ["Gemini haftalık", "Gemini 5 saat", "Claude/GPT haftalık", "Claude/GPT 5 saat"])
+        XCTAssertEqual(periods.map(\.percentage), [6, 10, 0, 0])
+        XCTAssertEqual(Set(periods.map(\.keyComponent)).count, 4)
+        XCTAssertNil(periods.last?.resetsAt)
+        XCTAssertEqual(updated.map { ProviderUsage($0, now: now).compactDetail }, "Gemini 5sa · Claude/GPT hft %0")
         XCTAssertNotNil(updated?.resetsAt)
     }
 
@@ -749,10 +742,10 @@ final class LimitWidgetTests: XCTestCase {
         // Antigravity grubu (haftalık Claude/GPT).
         let claudeReset = now.addingTimeInterval(5 * 86400)
         let agyPayload = """
-        {"quota":{"buckets":[
-          {"modelId":"claude-opus-5-5-high","remainingFraction":0.4224696,"resetTime":"\(isoString(claudeReset))"},
-          {"modelId":"gemini-3.8-flash-tiered","remainingFraction":1,"resetTime":"\(isoString(now.addingTimeInterval(5 * 3600)))"}
-        ]}}
+        {"status":"SUCCESS","command":{"name":"usage","data":{"groups":[
+          {"name":"Claude and GPT models","buckets":[{"window":"weekly","remaining_fraction":0.4224696,"reset_time":"\(isoString(claudeReset))"}]},
+          {"name":"Gemini Models","buckets":[{"window":"5h","remaining_fraction":1,"reset_time":"\(isoString(now.addingTimeInterval(5 * 3600)))"}]}
+        ]}}}
         """
         let agy = try XCTUnwrap(collector.applyAntigravityQuotaData(Data(agyPayload.utf8), to: percentCard(key: .antigravity, name: "Antigravity", window: .fiveHour), now: now))
         let agyPeak = try XCTUnwrap(UsageOverview.peak(in: [agy], now: now))
@@ -1047,20 +1040,17 @@ final class LimitWidgetTests: XCTestCase {
         XCTAssertFalse(withPlan.secondaryLine.contains("gpt-6.2-sol"))
     }
 
-    func testAntigravityModelBucketsWinOverSummary() throws {
+    func testAntigravityUsesReportedWindowEvenWhenWeeklyResetIsNear() throws {
         let now = Date(timeIntervalSince1970: 1_794_600_000)
-        let claudeReset = now.addingTimeInterval(5 * 86400)
+        let claudeReset = now.addingTimeInterval(45 * 60)
         let geminiReset = now.addingTimeInterval(5 * 3600)
         let collector = LocalUsageCollector(homeDirectoryURL: makeTempDir(), allowLiveProbes: false)
 
         let payload = """
-        {"summary":{"groups":[{"displayName":"Claude and GPT models","buckets":[{"window":"weekly","remainingFraction":1},{"window":"5h","remainingFraction":1}]}]},
-         "quota":{"buckets":[
-          {"modelId":"claude-opus-5-5-high","remainingFraction":0.4224696,"resetTime":"\(isoString(claudeReset))"},
-          {"modelId":"gpt-oss-120b-medium","remainingFraction":0.4224696,"resetTime":"\(isoString(claudeReset))"},
-          {"modelId":"gemini-3.8-flash-tiered","remainingFraction":1,"resetTime":"\(isoString(geminiReset))"},
-          {"modelId":"tab_flash_lite_preview","remainingFraction":1}
-         ]}}
+        {"status":"SUCCESS","command":{"name":"usage","data":{"groups":[
+          {"name":"Gemini Models","buckets":[{"window":"5h","remaining_fraction":1,"reset_time":"\(isoString(geminiReset))"}]},
+          {"name":"Claude and GPT models","buckets":[{"window":"weekly","remaining_fraction":0.4224696,"reset_time":"\(isoString(claudeReset))"}]}
+        ]}}}
         """
         let card = percentCard(key: .antigravity, name: "Antigravity 5sa", window: .fiveHour)
         let updated = try XCTUnwrap(collector.applyAntigravityQuotaData(Data(payload.utf8), to: card, now: now))
@@ -1087,14 +1077,80 @@ final class LimitWidgetTests: XCTestCase {
 
         // Gemini daha doluysa ana değer 5 saatlik pencereden gelir.
         let geminiHeavy = payload.replacingOccurrences(
-            of: "\"modelId\":\"gemini-3.8-flash-tiered\",\"remainingFraction\":1",
-            with: "\"modelId\":\"gemini-3.8-flash-tiered\",\"remainingFraction\":0.1"
+            of: "\"remaining_fraction\":1", with: "\"remaining_fraction\":0.1"
         )
         let gemini = try XCTUnwrap(collector.applyAntigravityQuotaData(Data(geminiHeavy.utf8), to: card, now: now))
         XCTAssertEqual(gemini.usedAmount, 90.0, accuracy: 0.01)
         XCTAssertEqual(gemini.displayWindow, .fiveHour)
         XCTAssertEqual(gemini.quotaKindLabel, "5 saatlik kota")
         XCTAssertEqual(try XCTUnwrap(gemini.resetsAt).timeIntervalSince1970, geminiReset.timeIntervalSince1970, accuracy: 1.0)
+    }
+
+    func testAntigravityRunsUsageSubcommandAndWaitsForExit() async throws {
+        let home = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let bin = home.appendingPathComponent(".local/bin")
+        try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
+        let executable = bin.appendingPathComponent("agy")
+        let script = """
+        #!/bin/sh
+        [ "$#" = 2 ] && [ "$1" = usage ] && [ "$2" = --json ] || exit 1
+        echo '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini","buckets":[{"window":"5h","remaining_fraction":0.25}]}]}}}'
+        exec 1>&-
+        /bin/sleep 0.05
+        """
+        try script.write(to: executable, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+        let collector = LocalUsageCollector(homeDirectoryURL: home, allowLiveProbes: true)
+        let item = percentCard(key: .antigravity, name: "Antigravity", window: .weekly)
+        let result = await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .utility).async {
+                continuation.resume(returning: collector.collectUsage(for: item))
+            }
+        }
+        XCTAssertEqual(result.readStatus, .live)
+        XCTAssertEqual(result.usagePercentage, 75)
+        XCTAssertEqual(result.effectiveWindow, .fiveHour)
+    }
+
+    func testAntigravityInvalidUsageCannotReplaceLastReading() {
+        let collector = LocalUsageCollector(homeDirectoryURL: makeTempDir(), allowLiveProbes: false)
+        let payload = """
+        {"status":"SUCCESS","command":{"name":"usage","data":{"groups":[
+          {"name":"Gemini Models","buckets":[{"window":"5h","remaining_fraction":0.4}]}
+        ]}}}
+        """
+        for invalid in [
+            payload.replacingOccurrences(of: "SUCCESS", with: "ERROR"),
+            payload.replacingOccurrences(of: "usage", with: "models"),
+            payload.replacingOccurrences(of: "5h", with: "unknown"),
+            payload.replacingOccurrences(of: "0.4", with: "-0.4"),
+            payload.replacingOccurrences(of: "0.4", with: "1.2"),
+            payload.replacingOccurrences(of: "0.4", with: "null"),
+            "{}"
+        ] {
+            XCTAssertNil(collector.parseAntigravityQuota(Data(invalid.utf8), readAt: Date()))
+        }
+    }
+
+    func testAntigravityCLIFailureKeepsUnexpiredReadings() throws {
+        let now = Date(timeIntervalSince1970: 1_794_600_000)
+        let collector = LocalUsageCollector(homeDirectoryURL: makeTempDir(), allowLiveProbes: false)
+        let payload = """
+        {"status":"SUCCESS","command":{"name":"usage","data":{"groups":[
+          {"name":"Gemini Models","buckets":[
+            {"window":"5h","remaining_fraction":0.1,"reset_time":"\(isoString(now + 60))"},
+            {"window":"weekly","remaining_fraction":0.6,"reset_time":"\(isoString(now + 86400))"}]}
+        ]}}}
+        """
+        let item = percentCard(key: .antigravity, name: "Antigravity", window: .fiveHour)
+        let live = try XCTUnwrap(collector.applyAntigravityQuotaData(Data(payload.utf8), to: item, now: now))
+        XCTAssertEqual(live.usagePercentage, 90)
+        let stale = collector.collectUsage(for: live, now: now + 90)
+        XCTAssertEqual(stale.readStatus, .stale)
+        XCTAssertEqual(stale.valueMeasuredAt, now)
+        XCTAssertEqual(stale.usagePercentage, 40)
+        XCTAssertEqual(stale.effectiveWindow, .weekly)
     }
 
     func testReadStatusFieldsRoundTripAndLegacyDecode() throws {

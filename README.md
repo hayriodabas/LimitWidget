@@ -22,7 +22,7 @@ macOS için menü çubuğunda yaşayan yapay zekâ kota izleyicisi. **Claude Cod
 ## Kota kaynakları
 
 - **Claude Code** için `claude` CLI üzerinden `get_usage` sorgulanır. Beş saatlik, haftalık ve model bazlı kotalar okunur. Otomatik sorgular arasında en az 110 saniye vardır. Elle yenileme bu süreyi beklemez. Geçerli olduğunda `plan-usage-history.json` yedek olarak kullanılır.
-- **Antigravity** yerel OmniRoute oturumu üzerinden Cloud Code `retrieveUserQuota` model gruplarını okur. Gemini ve Claude/GPT ayrı gösterilir.
+- **Antigravity** için bu Mac’te oturum açılmış Antigravity CLI gerekir. LimitWidget `agy usage --json` komutuyla Gemini ve Claude/GPT gruplarının beş saatlik ve haftalık kotalarını okur. Her dönemin kalan oranını kullanıma çevirir ve en dolu dönemi ana değer olarak gösterir. Menü panelinde her grubun en dolu dönemi, ana pencerede ise tüm dönemler görünür. Oturum açma ve hesap seçimi `agy` tarafından yönetilir.
 - **Codex** için `codex app-server` üzerinden `account/rateLimits/read` çağrılır. Dönemler bildirilen süreye göre eşleştirilir. Örneğin 300 dakika beş saatlik, 10080 dakika haftalık kotadır. Son canlı okumadan daha yeni bir yerel oturum kaydı yedek olarak kullanılabilir.
 - **OpenCode** için yerel oturumla `opencode.ai/zen/go/v1/usage` sorgulanır. Beş saatlik, haftalık ve aylık dönemlerin oranları ve bilinen yenilenme zamanları ayrı tutulur. Yüzdelik kota okunamadığında yerel oturum maliyetinden oran türetilmez.
 

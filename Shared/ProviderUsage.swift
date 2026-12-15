@@ -34,6 +34,13 @@ struct ProviderUsage: Identifiable {
         guard let primary, periods.count > 1 else {
             return subscription.baseSecondaryLine
         }
+        if subscription.effectiveProviderKey == LocalProviderKey.antigravity.rawValue,
+           periods.count > 2 {
+            // Dar panelde her model grubunun en dolu dönemini göster.
+            let other = QuotaPeriod.peak(in: periods.filter { $0.name != primary.name })
+            guard let other else { return primary.shortLabel }
+            return "\(primary.compactLabel) · \(other.compactLabel) %\(other.percentage)"
+        }
         let others = periods.filter { $0 != primary && $0 != secondaryWarning }
             .sorted { $0.ratio > $1.ratio }
         return ([primary.compactLabel] + others.map { "\($0.compactLabel) %\($0.percentage)" })

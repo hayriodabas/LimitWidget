@@ -372,7 +372,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate, NSApplicationDeleg
         let window = NSWindow(contentViewController: hosting)
         window.title = "LimitWidget"
         window.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
-        window.setContentSize(NSSize(width: 800, height: 650))
+        window.setContentSize(NSSize(width: 800, height: 710))
         window.titlebarAppearsTransparent = true
         window.toolbarStyle = .unified
         window.isOpaque = false

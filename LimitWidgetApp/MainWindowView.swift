@@ -48,7 +48,7 @@ struct MainWindowView: View {
             }
             .scrollBounceBehavior(.basedOnSize)
         }
-        .frame(minWidth: 680, idealWidth: 800, minHeight: 380, idealHeight: 650)
+        .frame(minWidth: 680, idealWidth: 800, minHeight: 380, idealHeight: 710)
         .navigationTitle("LimitWidget")
         .navigationSubtitle(windowSubtitle)
         .toolbar { toolbarContent }
@@ -385,7 +385,7 @@ private struct ProviderCardRow: View {
 
     private var columns: [GridItem] {
         Array(repeating: GridItem(.flexible(), spacing: 20, alignment: .topLeading),
-              count: min(3, row.periods.count))
+              count: row.periods.count == 4 ? 2 : min(3, row.periods.count))
     }
 
     private var actionsMenu: some View {
