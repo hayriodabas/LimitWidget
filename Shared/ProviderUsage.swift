@@ -11,6 +11,39 @@ struct ProviderUsage: Identifiable {
 
     var id: UUID { subscription.id }
     var percentText: String { primary.map { AISubscription.percentText($0.percentage) } ?? "—" }
+    var showsRemaining: Bool {
+        subscription.dataSource == .localAuto &&
+        subscription.effectiveProviderKey == LocalProviderKey.antigravity.rawValue &&
+        primary?.name != nil
+    }
+    var summaryText: String { showsRemaining ? "\(percentText) kullanıldı" : percentText }
+
+    struct ModelQuota: Identifiable {
+        let name: String
+        let weekly: QuotaPeriod?
+        let fiveHour: QuotaPeriod?
+        var id: String { name }
+
+        var detail: String {
+            let values = [weekly, fiveHour].compactMap { period -> String? in
+                guard let period, let window = period.window else { return nil }
+                return "\(QuotaPeriod.noun(window)) \(period.remainingText) kaldı"
+            }
+            return ([name] + values).joined(separator: " · ")
+        }
+    }
+
+    // CLI sıralaması değişebilir. Eksik dönem boş kalır.
+    var modelQuotas: [ModelQuota] {
+        guard showsRemaining else { return [] }
+        var seen = Set<String>()
+        return periods.compactMap { period in
+            guard let name = period.name, seen.insert(name).inserted else { return nil }
+            return ModelQuota(name: name,
+                              weekly: periods.first { $0.name == name && $0.window == .weekly },
+                              fiveHour: periods.first { $0.name == name && $0.window == .fiveHour })
+        }
+    }
 
     init(_ item: AISubscription, now: Date) {
         subscription = item
@@ -31,15 +64,11 @@ struct ProviderUsage: Identifiable {
 
     var compactDetail: String {
         if let freshness { return freshness }
+        if showsRemaining, let primary {
+            return "\(primary.compactLabel) · \(primary.remainingText) kaldı"
+        }
         guard let primary, periods.count > 1 else {
             return subscription.baseSecondaryLine
-        }
-        if subscription.effectiveProviderKey == LocalProviderKey.antigravity.rawValue,
-           periods.count > 2 {
-            // Dar panelde her model grubunun en dolu dönemini göster.
-            let other = QuotaPeriod.peak(in: periods.filter { $0.name != primary.name })
-            guard let other else { return primary.shortLabel }
-            return "\(primary.compactLabel) · \(other.compactLabel) %\(other.percentage)"
         }
         let others = periods.filter { $0 != primary && $0 != secondaryWarning }
             .sorted { $0.ratio > $1.ratio }
@@ -129,6 +158,8 @@ extension AISubscription {
 }
 
 extension QuotaPeriod {
+    var remainingText: String { AISubscription.percentText(100 - percentage) }
+
     var compactLabel: String {
         guard let name, let window else { return shortLabel }
         return "\(name) \(window.shortLabel.lowercased())"

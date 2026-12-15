@@ -20,6 +20,45 @@ struct ProviderUsageTests {
         return try #require(collector.applyOpenCodeQuotaData(Data(payload.utf8), to: item, now: now))
     }
 
+    @Test func antigravityDistinguishesRemainingFromPeakUsage() throws {
+        let data = """
+        {"status":"SUCCESS","command":{"name":"usage","data":{"groups":[
+          {"name":"Gemini Models","buckets":[
+            {"window":"weekly","remaining_fraction":0.6856},{"window":"5h","remaining_fraction":0.9437}]},
+          {"name":"Claude and GPT models","buckets":[
+            {"window":"5h","remaining_fraction":1},{"window":"weekly","remaining_fraction":0.50}]}
+        ]}}}
+        """
+        let item = AISubscription(providerKey: "antigravity", providerName: "Antigravity",
+                                  usedAmount: 0, totalLimit: 100, dataSource: .localAuto)
+        let live = try #require(collector.applyAntigravityQuotaData(Data(data.utf8), to: item, now: now))
+        let row = ProviderUsage(live, now: now)
+        #expect(row.periods.map(\.percentage) == [31, 6, 0, 50])
+        #expect(row.peak?.percentage == 50)
+        #expect(row.compactDetail == "Claude/GPT hft · %50 kaldı")
+        #expect(live.tooltipLine(now: now) == """
+            Antigravity: %50 kullanıldı
+            Gemini · haftalık %69 kaldı · 5 saat %94 kaldı
+            Claude/GPT · haftalık %50 kaldı · 5 saat %100 kaldı
+            """)
+        #expect(UsageAlertPlanner.plan([live], threshold: 90, notified: [], isEnabled: true, now: now).alerts.isEmpty)
+    }
+
+    @Test func antigravityDistinguishesExhaustedAndMissingPeriods() throws {
+        let data = """
+        {"status":"SUCCESS","command":{"name":"usage","data":{"groups":[
+          {"name":"Gemini Models","buckets":[{"window":"5h","remaining_fraction":0}]}
+        ]}}}
+        """
+        let item = AISubscription(providerKey: "antigravity", providerName: "Antigravity",
+                                  usedAmount: 0, totalLimit: 100, dataSource: .localAuto)
+        let live = try #require(collector.applyAntigravityQuotaData(Data(data.utf8), to: item, now: now))
+        #expect(live.tooltipLine(now: now) == "Antigravity: %100 kullanıldı\nGemini · 5 saat %0 kaldı")
+        #expect(ProviderUsage(live, now: now).compactDetail == "Gemini 5sa · %0 kaldı")
+        let manual = AISubscription(providerName: "Antigravity", usedAmount: 18, totalLimit: 100)
+        #expect(manual.tooltipLine(now: now) == "Antigravity: %18")
+    }
+
     @Test func openCodeTracksEachResetAndKeepsLastReading() throws {
         let live = try openCode()
         #expect(live.readStatus == .live)

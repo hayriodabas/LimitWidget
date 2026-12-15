@@ -500,7 +500,7 @@ final class LimitWidgetTests: XCTestCase {
         XCTAssertEqual(periods.map(\.percentage), [6, 10, 0, 0])
         XCTAssertEqual(Set(periods.map(\.keyComponent)).count, 4)
         XCTAssertNil(periods.last?.resetsAt)
-        XCTAssertEqual(updated.map { ProviderUsage($0, now: now).compactDetail }, "Gemini 5sa · Claude/GPT hft %0")
+        XCTAssertEqual(updated.map { ProviderUsage($0, now: now).compactDetail }, "Gemini 5sa · %90 kaldı")
         XCTAssertNotNil(updated?.resetsAt)
     }
 

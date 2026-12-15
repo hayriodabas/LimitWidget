@@ -262,7 +262,7 @@ private struct OverviewCard: View {
                                 .accessibilityLabel(freshness)
                         }
                     }
-                    Text("\(period.shortLabel) · %\(100 - period.percentage) kaldı")
+                    Text("\(period.shortLabel) · \(period.remainingText) kaldı")
                         .lineLimit(2)
                         .foregroundStyle(.secondary)
                 } else {
@@ -367,7 +367,7 @@ private struct ProviderCardRow: View {
                             .accessibilityAddTraits(period == row.primary ? .isSelected : [])
                             .help("Ana kota olarak seç · \(period.shortLabel)")
                         } else {
-                            PeriodMeter(period: period, now: now, pinned: false)
+                            PeriodMeter(period: period, now: now, pinned: false, showsRemaining: row.showsRemaining)
                         }
                     }
                 }
@@ -384,8 +384,9 @@ private struct ProviderCardRow: View {
     }
 
     private var columns: [GridItem] {
-        Array(repeating: GridItem(.flexible(), spacing: 20, alignment: .topLeading),
-              count: row.periods.count == 4 ? 2 : min(3, row.periods.count))
+        let limit = row.showsRemaining || row.periods.count == 4 ? 2 : 3
+        return Array(repeating: GridItem(.flexible(), spacing: 20, alignment: .topLeading),
+                     count: min(limit, row.periods.count))
     }
 
     private var actionsMenu: some View {
@@ -446,6 +447,7 @@ private struct PeriodMeter: View {
     let period: QuotaPeriod
     let now: Date
     let pinned: Bool
+    var showsRemaining = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -454,6 +456,10 @@ private struct PeriodMeter: View {
                     Text(period.shortLabel).fixedSize()
                     if period.name == nil, let window = period.window {
                         Text(window.shortLabel)
+                    } else if showsRemaining {
+                        Text(period.compactLabel)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
                     } else {
                         Text(period.shortLabel).lineLimit(2)
                     }
@@ -469,21 +475,28 @@ private struct PeriodMeter: View {
                 Text(AISubscription.percentText(period.percentage))
                     .numericStyle(size: 16)
                     .fixedSize()
+                if showsRemaining {
+                    Text("kullanıldı").font(.caption).foregroundStyle(.secondary).fixedSize()
+                }
             }
             UsageBar(ratio: period.ratio, height: 5)
                 .accessibilityHidden(true)
-            if let date = period.resetsAt, let duration = AISubscription.durationPhrase(until: date, now: now) {
-                Label(duration, systemImage: "arrow.clockwise")
-                    .labelStyle(CompactLabelStyle())
-                    .help(date.formatted(date: .abbreviated, time: .shortened))
-                    .accessibilityLabel("\(duration) sonra yenilenir")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            } else {
-                Text("Yenilenme belirsiz")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+            HStack(spacing: 4) {
+                if showsRemaining {
+                    Text("\(period.remainingText) kaldı").fontWeight(.medium).fixedSize()
+                    Spacer(minLength: 0)
+                }
+                if let date = period.resetsAt, let duration = AISubscription.durationPhrase(until: date, now: now) {
+                    Label(duration, systemImage: "arrow.clockwise")
+                        .labelStyle(CompactLabelStyle())
+                        .help(date.formatted(date: .abbreviated, time: .shortened))
+                        .accessibilityLabel("\(duration) sonra yenilenir")
+                } else {
+                    Text("Yenilenme belirsiz")
+                }
             }
+            .font(.caption)
+            .foregroundStyle(.secondary)
         }
         .contentShape(Rectangle())
         .accessibilityElement(children: .combine)

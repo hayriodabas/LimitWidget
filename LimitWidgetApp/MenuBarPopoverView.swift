@@ -96,7 +96,7 @@ struct MenuBarPopoverView: View {
         return Button {
             onOpenMainWindow?()
         } label: {
-            ProviderSummaryRow(subscription: subscription, now: now)
+            ProviderSummaryRow(subscription: subscription, now: now, expandModelQuotas: true)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 9)
                 .background(

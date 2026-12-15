@@ -7,6 +7,7 @@ struct ProviderSummaryRow: View {
     var iconSize: CGFloat = 28
     var now: Date = Date()
     var isPreview = false
+    var expandModelQuotas = false
 
     var body: some View {
         let usage = ProviderUsage(subscription, now: now)
@@ -32,7 +33,7 @@ struct ProviderSummaryRow: View {
                             .background(UsageTone.color(for: warning.severity).opacity(0.17), in: Capsule())
                     }
 
-                    Text(usage.percentText)
+                    Text(usage.summaryText)
                         .fixedSize()
                         .numericStyle(size: 13)
                         .foregroundStyle(UsageTone.textStyle(for: usage.primary?.severity ?? .normal))
@@ -58,6 +59,26 @@ struct ProviderSummaryRow: View {
                 }
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
+
+                if expandModelQuotas && usage.showsRemaining {
+                    Grid(horizontalSpacing: 12, verticalSpacing: 3) {
+                        GridRow {
+                            Text("Kalan kota").frame(maxWidth: .infinity, alignment: .leading)
+                            Text("Haftalık")
+                            Text("5 saat")
+                        }
+                        .foregroundStyle(.secondary)
+                        ForEach(usage.modelQuotas) { model in
+                            GridRow {
+                                Text(model.name).gridColumnAlignment(.leading)
+                                Text(model.weekly?.remainingText ?? "—")
+                                Text(model.fiveHour?.remainingText ?? "—")
+                            }
+                        }
+                    }
+                    .font(.system(size: 11.5).monospacedDigit())
+                    .padding(.top, 3)
+                }
             }
         }
         .accessibilityElement(children: .combine)

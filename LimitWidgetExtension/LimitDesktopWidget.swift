@@ -139,7 +139,7 @@ private struct ProviderRingCell: View {
             }
         }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("\(subscription.providerName) \(usage.percentText)")
+        .accessibilityLabel(subscription.tooltipLine(now: now))
     }
 }
 

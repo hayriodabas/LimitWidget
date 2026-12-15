@@ -814,7 +814,11 @@ extension AISubscription {
     /// Menü çubuğu ipucu satırı: "Codex: %54 · 5 saat %90" (en dolu dönem ana dönemden farklıysa).
     func tooltipLine(now: Date = Date()) -> String {
         let usage = ProviderUsage(self, now: now)
-        var line = "\(providerName): \(usage.percentText)"
+        var line = "\(providerName): \(usage.summaryText)"
+        if usage.showsRemaining {
+            if let freshness = usage.freshness { line += " · \(freshness)" }
+            return ([line] + usage.modelQuotas.map(\.detail)).joined(separator: "\n")
+        }
         if let peak = usage.peak, peak.percentage > (usage.primary?.percentage ?? 0) {
             line += " · \(peak.shortLabel) %\(peak.percentage)"
         }
