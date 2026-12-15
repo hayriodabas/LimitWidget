@@ -44,7 +44,7 @@ struct SettingsView: View {
             } header: {
                 Text("Güncelleme")
             } footer: {
-                Text("Kotalar bilgisayarınızdaki Claude Code, Codex, Antigravity ve OpenCode araçlarından okunur. Hiçbir veri bu Mac'in dışına gönderilmez.")
+                Text("Kota sorguları bu Mac’teki oturumlar üzerinden ilgili sağlayıcılara iletilir. Sonuçlar bu Mac’te saklanır.")
                     .foregroundStyle(.secondary)
             }
 
@@ -91,6 +91,7 @@ struct SettingsView: View {
                     Button("Geri Yükle…") {
                         showResetConfirmation = true
                     }
+                    .disabled(store.loadFailed)
                 }
             } header: {
                 Text("Sağlayıcılar")
@@ -105,7 +106,7 @@ struct SettingsView: View {
         }
         .formStyle(.grouped)
         .scrollBounceBehavior(.basedOnSize)
-        .frame(width: 500, height: 800)
+        .frame(width: 500, height: 680)
         .onAppear {
             preferences.refreshLaunchAtLoginStatus()
         }

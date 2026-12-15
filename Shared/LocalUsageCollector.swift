@@ -68,7 +68,7 @@ struct LocalUsageCollector: Sendable {
         case LocalProviderKey.codex.rawValue:
             return collectCodexUsage(subscription, now: now, force: force)
         case LocalProviderKey.opencode.rawValue:
-            return collectOpenCodeUsage(subscription, now: now)
+            return collectOpenCodeUsage(subscription, now: now, force: force)
         default:
             return subscription
         }
@@ -274,6 +274,18 @@ struct LocalUsageCollector: Sendable {
         }
         updated.totalLimit = 100
         updated.unitLabel = "%"
+        // Eski dolar cinsinden OpenCode kayıtlarında birimi ve dönem başına limiti koru.
+        if subscription.effectiveProviderKey == LocalProviderKey.opencode.rawValue,
+           subscription.unitLabel == "$", let primary {
+            let limit: Double = switch primary.window {
+            case .fiveHour: 12
+            case .weekly: 30
+            default: 60
+            }
+            updated.unitLabel = "$"
+            updated.totalLimit = limit
+            updated.usedAmount = roundTwo(primary.usedPercent * limit / 100)
+        }
         updated.resetsAt = primary?.resetsAt
         if updated.resetsAt == nil {
             let window = snapshot.primaryRule == .matchWindow ? (primary?.window ?? subscription.windowType) : subscription.windowType
@@ -431,10 +443,8 @@ struct LocalUsageCollector: Sendable {
             QuotaReading(label: "5sa", usedPercent: fiveHourUtil ?? 0, resetsAt: fiveHourReset, window: .fiveHour),
             QuotaReading(label: "Haftalık", usedPercent: weeklyUtil ?? 0, resetsAt: weeklyReset, window: .weekly)
         ]
-        // Alt başlık en fazla bir model satırı taşır (mevcut düzen).
-        if let firstScoped = scoped.first {
-            readings.append(firstScoped)
-        }
+        // Bir modelin yüksek kullanımı, yanıt sırasına bağlı olarak kaybolmamalı.
+        readings.append(contentsOf: scoped)
         return LiveQuotaSnapshot(readAt: readAt, readings: readings, note: nil, primaryRule: .matchWindow)
     }
 
@@ -720,15 +730,16 @@ struct LocalUsageCollector: Sendable {
             return "\(name) · \(Self.readingWindowSuffix(window))"
         }
 
-        return LiveQuotaSnapshot(
-            readAt: readAt,
-            readings: [
-                QuotaReading(label: label("Gemini", geminiWindow), usedPercent: gemini.used ?? 0, resetsAt: gemini.reset, window: geminiWindow),
-                QuotaReading(label: label("Claude/GPT", claudeGptWindow), usedPercent: claudeGpt.used ?? 0, resetsAt: claudeGpt.reset, window: claudeGptWindow)
-            ],
-            note: nil,
-            primaryRule: .maximum
-        )
+        var readings: [QuotaReading] = []
+        if let used = gemini.used {
+            readings.append(QuotaReading(label: label("Gemini", geminiWindow), usedPercent: used,
+                                         resetsAt: gemini.reset, window: geminiWindow))
+        }
+        if let used = claudeGpt.used {
+            readings.append(QuotaReading(label: label("Claude/GPT", claudeGptWindow), usedPercent: used,
+                                         resetsAt: claudeGpt.reset, window: claudeGptWindow))
+        }
+        return LiveQuotaSnapshot(readAt: readAt, readings: readings, note: nil, primaryRule: .maximum)
     }
 
     private func fetchAntigravityLiveQuotaData() -> ProbeAttempt {
@@ -1027,9 +1038,6 @@ struct LocalUsageCollector: Sendable {
         for (kind, label) in order {
             if let window = byWindow[kind] {
                 readings.append(QuotaReading(label: label, usedPercent: window.usedPercent, resetsAt: window.resetsAt, window: kind))
-            } else if kind == .fiveHour || kind == .weekly {
-                // Mevcut alt başlık düzeni iki pencereyi de gösterir.
-                readings.append(QuotaReading(label: label, usedPercent: 0, resetsAt: nil, window: kind))
             }
         }
         return LiveQuotaSnapshot(readAt: readAt, readings: readings, note: note, primaryRule: .matchWindow)
@@ -1198,14 +1206,20 @@ struct LocalUsageCollector: Sendable {
 
     // MARK: - OpenCode
 
-    private func collectOpenCodeUsage(_ subscription: AISubscription, now: Date) -> AISubscription {
-        if allowLiveProbes,
-           let liveData = fetchOpenCodeLiveQuota(),
-           let liveUpdated = applyOpenCodeQuotaData(liveData, to: subscription, now: now) {
-            return liveUpdated
-        }
-
-        return collectOpenCodeLocalDBFallback(subscription, now: now)
+    private func collectOpenCodeUsage(_ subscription: AISubscription, now: Date, force: Bool) -> AISubscription {
+        collectWithLiveSnapshot(
+            subscription,
+            providerKey: LocalProviderKey.opencode.rawValue,
+            now: now,
+            force: force,
+            probe: {
+                guard let data = fetchOpenCodeLiveQuota() else { return .failed("OpenCode kotası alınamadı") }
+                return .success(data)
+            },
+            parse: parseOpenCodeQuota,
+            fallback: { _, _ in nil },
+            legacyFallback: collectOpenCodeLocalDBFallback
+        )
     }
 
     func applyOpenCodeQuotaData(
@@ -1213,6 +1227,14 @@ struct LocalUsageCollector: Sendable {
         to subscription: AISubscription,
         now: Date
     ) -> AISubscription? {
+        guard let snapshot = parseOpenCodeQuota(data, readAt: now) else { return nil }
+        var updated = Self.render(snapshot, onto: subscription, now: now, status: .live, measuredAt: now)
+        updated.lastLiveReadAt = now
+        updated.liveSnapshot = snapshot
+        return updated
+    }
+
+    private func parseOpenCodeQuota(_ data: Data, readAt: Date) -> LiveQuotaSnapshot? {
         guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let usage = root["usage"] as? [String: Any] else {
             return nil
@@ -1236,45 +1258,23 @@ struct LocalUsageCollector: Sendable {
             return (max(0.0, min(100.0, pct)), resetAt)
         }
 
-        let rolling = parseWindow(usage["rolling"] as? [String: Any])
-        let weekly = parseWindow(usage["weekly"] as? [String: Any])
-        let monthly = parseWindow(usage["monthly"] as? [String: Any])
-
-        guard rolling != nil || weekly != nil || monthly != nil else {
-            return nil
+        let windows: [(String, SubscriptionWindowType)] = [
+            ("rolling", .fiveHour), ("weekly", .weekly), ("monthly", .monthly)
+        ]
+        let readings = windows.compactMap { key, window -> QuotaReading? in
+            guard let value = parseWindow(usage[key] as? [String: Any]) else { return nil }
+            return QuotaReading(
+                label: window.shortLabel, usedPercent: value.percent,
+                resetsAt: value.resetAt, window: window
+            )
         }
-
-        let rPct = rolling?.percent ?? 0.0
-        let wPct = weekly?.percent ?? 0.0
-        let mPct = monthly?.percent ?? 0.0
-
-        let selected: (percent: Double, resetAt: Date?, capDollars: Double)
-        switch subscription.windowType {
-        case .fiveHour:
-            selected = (rPct, rolling?.resetAt, 12.0)
-        case .weekly:
-            selected = (wPct, weekly?.resetAt, 30.0)
-        default:
-            selected = (mPct, monthly?.resetAt, 60.0)
+        guard !readings.isEmpty else { return nil }
+        let note = readings.first { $0.window == .monthly }.flatMap { monthly -> String? in
+            guard monthly.resetsAt.map({ $0 > readAt }) ?? true else { return nil }
+            let dollars = roundTwoDecimals(monthly.usedPercent / 100 * 60)
+            return "$\(AISubscription.formatNumber(dollars))/$60"
         }
-
-        var updated = subscription
-        if subscription.unitLabel == "$" {
-            updated.usedAmount = roundTwoDecimals(selected.percent / 100.0 * selected.capDollars)
-            updated.totalLimit = selected.capDollars
-            updated.unitLabel = "$"
-        } else {
-            updated.usedAmount = roundTwoDecimals(selected.percent)
-            updated.totalLimit = 100
-            updated.unitLabel = "%"
-        }
-
-        let monthlyUsedDollars = roundTwoDecimals(mPct / 100.0 * 60.0)
-        updated.subtitle = "5sa: %\(Int(rPct.rounded())) • Hft: %\(Int(wPct.rounded())) • Ay: %\(Int(mPct.rounded())) ($\(AISubscription.formatNumber(monthlyUsedDollars))/$60)"
-        updated.resetsAt = selected.resetAt
-        updated.resetDescription = selected.resetAt == nil ? "\(subscription.windowType.shortLabel) penceresi" : nil
-        updated.lastUpdated = now
-        return updated
+        return LiveQuotaSnapshot(readAt: readAt, readings: readings, note: note, primaryRule: .matchWindow)
     }
 
     private func fetchOpenCodeLiveQuota() -> Data? {
@@ -1373,8 +1373,6 @@ struct LocalUsageCollector: Sendable {
             updated.usedAmount = roundTwoDecimals(totalCost)
         case "M token":
             updated.usedAmount = roundTwoDecimals(Double(totalTokens) / 1_000_000.0)
-        case "%":
-            updated.usedAmount = roundTwoDecimals(min(totalCost / 60.0 * 100.0, 100.0))
         default:
             updated.usedAmount = Double(sessionCount)
         }

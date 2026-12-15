@@ -46,6 +46,12 @@ enum UsageSeverity: String, Codable, Equatable, Sendable {
     case warning
     case critical
 
+    static func forRatio(_ ratio: Double) -> Self {
+        if ratio >= 0.90 { return .critical }
+        if ratio >= 0.70 { return .warning }
+        return .normal
+    }
+
     var label: String {
         switch self {
         case .normal: return "Rahat"
@@ -64,15 +70,7 @@ struct SubQuotaMetric: Equatable, Sendable {
         min(max(Double(percentage) / 100.0, 0.0), 1.0)
     }
 
-    var severity: UsageSeverity {
-        if ratio >= 0.90 {
-            return .critical
-        } else if ratio >= 0.70 {
-            return .warning
-        } else {
-            return .normal
-        }
-    }
+    var severity: UsageSeverity { .forRatio(ratio) }
 }
 
 /// Abonelik kullanım verisinin kaynağı.
@@ -326,15 +324,7 @@ struct AISubscription: Identifiable, Codable, Equatable, Sendable {
     }
 
     /// Doluluk oranına göre renk/uyarı eşiği (<%70 yeşil, %70-%89 kehribar, >=%90 kırmızı).
-    var severity: UsageSeverity {
-        if usageRatio >= 0.90 {
-            return .critical
-        } else if usageRatio >= 0.70 {
-            return .warning
-        } else {
-            return .normal
-        }
-    }
+    var severity: UsageSeverity { .forRatio(usageRatio) }
 
     /// Kullanılan ve toplam değeri birimiyle biçimlendirir.
     var formattedUsageSummary: String {
@@ -497,7 +487,11 @@ extension AISubscription {
                 sortOrder: 3,
                 lastUpdated: now
             )
-        ]
+        ].map { item in
+            var pending = item
+            pending.readStatus = .unavailable
+            return pending
+        }
     }
 }
 
@@ -557,13 +551,6 @@ extension AISubscription {
         return "\(hours / 24) g önce"
     }
 
-    /// Panel satırındaki alt bilgi: tazelik notu (varsa) ve alt kotalar.
-    func rowDetailLine(relativeTo now: Date = Date()) -> String {
-        let base = compactMetricsSummary ?? baseSecondaryLine
-        guard let note = freshnessNote(relativeTo: now) else { return base }
-        return "\(note) · \(base)"
-    }
-
     /// Alt kotaları okunur etiketlerle döndürür ("5sa" → "5 saat", "Hft" → "Haftalık").
     var displayMetrics: [DisplayMetric] {
         subQuotaMetrics.enumerated().map { index, metric in
@@ -571,7 +558,7 @@ extension AISubscription {
                 id: index,
                 label: Self.friendlyMetricLabel(metric.label),
                 percentage: metric.percentage,
-                isPrimary: Self.metricLabel(metric.label, matches: windowType)
+                isPrimary: Self.metricLabel(metric.label, matches: effectiveWindow)
             )
         }
     }
@@ -605,7 +592,7 @@ extension AISubscription {
         return "\(baseSecondaryLine) · \(note)"
     }
 
-    private var baseSecondaryLine: String {
+    var baseSecondaryLine: String {
         if !subQuotaMetrics.isEmpty {
             let base = quotaKindLabel
             if let note = detailNote {
@@ -623,19 +610,7 @@ extension AISubscription {
     /// Yenilenmeye kalan süre ("2 sa 14 dk", "3 g 4 sa"); bilinmiyorsa nil.
     func resetPhrase(relativeTo now: Date = Date()) -> String? {
         guard let resetsAt else { return nil }
-        let interval = resetsAt.timeIntervalSince(now)
-        guard interval > 0 else { return "şimdi" }
-        let totalMinutes = max(Int(interval / 60), 1)
-        let days = totalMinutes / (60 * 24)
-        let hours = (totalMinutes % (60 * 24)) / 60
-        let minutes = totalMinutes % 60
-        if days > 0 {
-            return hours > 0 ? "\(days) g \(hours) sa" : "\(days) g"
-        }
-        if hours > 0 {
-            return minutes > 0 ? "\(hours) sa \(minutes) dk" : "\(hours) sa"
-        }
-        return "\(minutes) dk"
+        return Self.durationPhrase(until: resetsAt, now: now) ?? "şimdi"
     }
 
     /// "2 sa 14 dk sonra yenilenir" gibi tam cümle; yenilenme zamanı bilinmiyorsa nil.
@@ -671,13 +646,7 @@ extension AISubscription {
     }
 
     static func metricLabel(_ raw: String, matches window: SubscriptionWindowType) -> Bool {
-        switch (raw.lowercased(), window) {
-        case ("5sa", .fiveHour): return true
-        case ("hft", .weekly), ("haftalık", .weekly): return true
-        case ("ay", .monthly), ("aylık", .monthly): return true
-        case ("gün", .daily), ("günlük", .daily): return true
-        default: return false
-        }
+        Self.window(forMetricLabel: raw) == window
     }
 }
 
@@ -697,10 +666,18 @@ struct QuotaPeriod: Equatable, Sendable {
     var percentage: Int { Int(min(max(usedPercent, 0), 100).rounded()) }
     var ratio: Double { min(max(usedPercent / 100.0, 0.0), 1.0) }
 
-    var severity: UsageSeverity {
-        if ratio >= 0.90 { return .critical }
-        if ratio >= 0.70 { return .warning }
-        return .normal
+    var severity: UsageSeverity { .forRatio(ratio) }
+
+    static func peak(in periods: [Self]) -> Self? {
+        periods.max { lhs, rhs in
+            if lhs.usedPercent != rhs.usedPercent { return lhs.usedPercent < rhs.usedPercent }
+            if lhs.isPrimary != rhs.isPrimary { return !lhs.isPrimary }
+            switch (lhs.resetsAt, rhs.resetsAt) {
+            case let (l?, r?): return l > r
+            case (nil, _?): return true
+            default: return false
+            }
+        }
     }
 
     /// Kısa etiket: "5 saat", "Haftalık", "Fable", "Claude/GPT haftalık".
@@ -795,6 +772,7 @@ extension AISubscription {
             resetsAt: primaryExpired ? nil : resetsAt,
             isPrimary: true
         )
+        guard dataSource == .localAuto else { return [primary] }
         let metrics = subQuotaMetrics
         guard !metrics.isEmpty else { return [primary] }
 
@@ -821,15 +799,7 @@ extension AISubscription {
 
     /// En dolu dönem; eşitlikte ana dönem, sonra en yakın yenilenme öne geçer.
     func peakPeriod(now: Date = Date()) -> QuotaPeriod? {
-        quotaPeriods(now: now).max { lhs, rhs in
-            if lhs.percentage != rhs.percentage { return lhs.percentage < rhs.percentage }
-            if lhs.isPrimary != rhs.isPrimary { return !lhs.isPrimary }
-            switch (lhs.resetsAt, rhs.resetsAt) {
-            case let (l?, r?): return l > r
-            case (nil, _?): return true
-            default: return false
-            }
-        }
+        QuotaPeriod.peak(in: quotaPeriods(now: now))
     }
 
     /// En dolu dönemin oranı (okunamayan kayıtta 0).
@@ -843,8 +813,9 @@ extension AISubscription {
 
     /// Menü çubuğu ipucu satırı: "Codex: %54 · 5 saat %90" (en dolu dönem ana dönemden farklıysa).
     func tooltipLine(now: Date = Date()) -> String {
-        var line = "\(providerName): \(percentText)"
-        if let peak = peakPeriod(now: now), !peak.isPrimary, peak.percentage > usagePercentage {
+        let usage = ProviderUsage(self, now: now)
+        var line = "\(providerName): \(usage.percentText)"
+        if let peak = usage.peak, peak.percentage > (usage.primary?.percentage ?? 0) {
             line += " · \(peak.shortLabel) %\(peak.percentage)"
         }
         return line
@@ -898,6 +869,8 @@ enum UsageOverview {
         if warning.count > 1 {
             return "\(warning.count) sağlayıcı sınıra yaklaşıyor"
         }
+        if active.allSatisfy({ $0.readStatus == .unavailable }) { return "Kotalar okunamadı" }
+        if active.contains(where: { $0.freshnessNote(relativeTo: now) != nil }) { return "Bazı kotalar güncel değil" }
         return "Tüm kotalar rahat"
     }
 

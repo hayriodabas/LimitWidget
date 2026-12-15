@@ -39,9 +39,7 @@ enum UsageTone {
     }
 
     static func severity(forRatio ratio: Double) -> UsageSeverity {
-        if ratio >= 0.90 { return .critical }
-        if ratio >= 0.70 { return .warning }
-        return .normal
+        .forRatio(ratio)
     }
 }
 

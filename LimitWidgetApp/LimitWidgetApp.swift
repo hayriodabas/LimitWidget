@@ -39,6 +39,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate, NSApplicationDeleg
     private var isPinnedByClick = false
     private var isPointerInButton = false
     private var isPointerInPopover = false
+    private var resetTask: Task<Void, Never>?
     private var hoverOpenTask: Task<Void, Never>?
     private var hoverCloseTask: Task<Void, Never>?
     private var appliedRefreshInterval: Int
@@ -199,26 +200,36 @@ final class StatusBarController: NSObject, NSPopoverDelegate, NSApplicationDeleg
 
     private func updateStatusButtonAppearance() {
         guard let button = statusItem.button else { return }
-        let peak = store.highestUsagePercentage
-        let hasActive = !store.activeSubscriptions.isEmpty
-        let severity = UsageTone.severity(forRatio: Double(peak) / 100)
+        let active = store.activeSubscriptions
+        let now = Date()
+        let peak = UsageOverview.peak(in: active, now: now)?.period
+        resetTask?.cancel()
+        if let date = UsageOverview.nextReset(in: active, now: now) {
+            // Uzun otomatik okuma aralıklarında da süresi biten kotayı rozetten kaldır.
+            resetTask = Task { [weak self] in
+                try? await Task.sleep(for: .seconds(date.timeIntervalSince(now)))
+                guard !Task.isCancelled else { return }
+                self?.updateStatusButtonAppearance()
+            }
+        }
+        button.image = MenuBarGaugeImage.make(ratio: peak?.ratio ?? 0)
 
-        button.image = MenuBarGaugeImage.make(ratio: hasActive ? Double(peak) / 100 : 0)
-
-        if preferences.menuBarDisplay == .peakPercent && hasActive {
+        if preferences.menuBarDisplay == .peakPercent && !active.isEmpty {
             var attributes: [NSAttributedString.Key: Any] = [
                 .font: NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .medium),
                 .baselineOffset: 0.5
             ]
-            if severity == .critical {
+            if peak?.severity == .critical {
                 attributes[.foregroundColor] = NSColor.systemRed
             }
-            button.attributedTitle = NSAttributedString(string: " %\(peak)", attributes: attributes)
+            let value = peak.map { AISubscription.percentText($0.percentage) } ?? "—"
+            button.attributedTitle = NSAttributedString(string: " \(value)", attributes: attributes)
         } else {
             button.attributedTitle = NSAttributedString(string: "")
         }
 
-        let summaryLines = store.activeSubscriptions.map { $0.tooltipLine() }
+        button.setAccessibilityValue(UsageOverview.headline(for: active, now: now))
+        let summaryLines = active.map { $0.tooltipLine(now: now) }
         button.toolTip = summaryLines.isEmpty ? "LimitWidget" : summaryLines.joined(separator: "\n")
     }
 
@@ -355,12 +366,13 @@ final class StatusBarController: NSObject, NSPopoverDelegate, NSApplicationDeleg
                     .ignoresSafeArea()
             }
         )
-        hosting.sizingOptions = [.preferredContentSize]
+        hosting.sizingOptions = [.minSize]
         hosting.sceneBridgingOptions = [.toolbars, .title]
 
         let window = NSWindow(contentViewController: hosting)
         window.title = "LimitWidget"
-        window.styleMask = [.titled, .closable, .miniaturizable, .fullSizeContentView]
+        window.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
+        window.setContentSize(NSSize(width: 800, height: 650))
         window.titlebarAppearsTransparent = true
         window.toolbarStyle = .unified
         window.isOpaque = false

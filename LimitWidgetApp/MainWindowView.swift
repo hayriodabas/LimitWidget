@@ -1,63 +1,54 @@
 import SwiftUI
 
-/// Ana pencere: özet kartı ve sağlayıcı listesi. Araç çubuğu düğmeleri sistemin cam araç çubuğunda görünür.
 struct MainWindowView: View {
-    enum SortMode: String, CaseIterable, Identifiable {
-        case custom
-        case usage
-
-        var id: String { rawValue }
-
-        var title: String {
-            switch self {
-            case .custom: return "Kendi sıram"
-            case .usage: return "Kullanıma göre"
-            }
-        }
-    }
-
     @Bindable var store: SubscriptionStore
     var onOpenSettings: () -> Void = {}
 
-    @State private var sortMode: SortMode = .custom
-    @State private var showsOnlyAttention = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var order: ProviderUsage.Order = .custom
+    @State private var filter: ProviderUsage.Filter = .all
     @State private var editingSubscription: AISubscription?
     @State private var isAddingNew = false
     @State private var pendingDeletion: AISubscription?
 
-    private var visibleSubscriptions: [AISubscription] {
-        var items = store.orderedSubscriptions
-        if showsOnlyAttention {
-            let now = Date()
-            items = items.filter { $0.peakRatio(now: now) >= 0.70 }
-        }
-        if sortMode == .usage {
-            let now = Date()
-            items.sort { $0.peakRatio(now: now) > $1.peakRatio(now: now) }
-        }
-        return items
-    }
-
     var body: some View {
         TimelineView(.periodic(from: .now, by: 30)) { context in
-            VStack(alignment: .leading, spacing: 24) {
-                OverviewCard(store: store, now: context.date)
-
-                providersSection(now: context.date)
-
-                if let message = store.lastErrorMessage {
-                    Label(message, systemImage: "exclamationmark.triangle.fill")
-                        .font(.system(size: 12))
-                        .foregroundStyle(.secondary)
-                        .symbolRenderingMode(.multicolor)
+            let rows = store.orderedSubscriptions.map { ProviderUsage($0, now: context.date) }
+            let summary = QuotaSummary(rows)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 20) {
+                    if let message = store.lastErrorMessage {
+                        HStack {
+                            Label(message, systemImage: "exclamationmark.triangle.fill")
+                                .symbolRenderingMode(.multicolor)
+                            Spacer()
+                            Button("Yeniden Dene") { Task { await store.syncLocalUsageAsync() } }
+                        }
+                    }
+                    if !rows.isEmpty {
+                        OverviewCard(summary: summary, now: context.date)
+                        providersSection(rows: rows, summary: summary, now: context.date)
+                    } else if !store.loadFailed {
+                        ContentUnavailableView {
+                            Label("Henüz sağlayıcı yok", systemImage: "gauge.with.dots.needle.33percent")
+                        } description: {
+                            Text("Otomatik bir kota bağlayın veya kullanımı elle girin.")
+                        } actions: {
+                            Button("Sağlayıcı Ekle") { isAddingNew = true }
+                                .buttonStyle(.glassProminent)
+                        }
+                        .frame(minHeight: 320)
+                    }
                 }
+                .frame(maxWidth: 1000)
+                .padding(.horizontal, 22)
+                .padding(.top, 10)
+                .padding(.bottom, 22)
+                .frame(maxWidth: .infinity)
             }
-            .padding(.horizontal, 24)
-            .padding(.top, 12)
-            .padding(.bottom, 24)
+            .scrollBounceBehavior(.basedOnSize)
         }
-        .frame(width: 720)
-        .fixedSize(horizontal: false, vertical: true)
+        .frame(minWidth: 680, idealWidth: 800, minHeight: 380, idealHeight: 650)
         .navigationTitle("LimitWidget")
         .navigationSubtitle(windowSubtitle)
         .toolbar { toolbarContent }
@@ -87,7 +78,7 @@ struct MainWindowView: View {
             presenting: pendingDeletion
         ) { item in
             Button("Sil", role: .destructive) {
-                withAnimation(.snappy) {
+                withAnimation(reduceMotion ? nil : .snappy) {
                     store.delete(id: item.id)
                 }
             }
@@ -100,6 +91,7 @@ struct MainWindowView: View {
     private var windowSubtitle: String {
         let active = store.activeSubscriptions.count
         let total = store.subscriptions.count
+        if store.loadFailed { return "Liste okunamadı" }
         if total == 0 { return "Sağlayıcı yok" }
         return active == total ? "\(total) sağlayıcı izleniyor" : "\(active)/\(total) sağlayıcı izleniyor"
     }
@@ -108,24 +100,6 @@ struct MainWindowView: View {
 
     @ToolbarContentBuilder
     private var toolbarContent: some ToolbarContent {
-        ToolbarItem(placement: .primaryAction) {
-            Menu {
-                Picker("Sıralama", selection: $sortMode) {
-                    ForEach(SortMode.allCases) { mode in
-                        Text(mode.title).tag(mode)
-                    }
-                }
-                .pickerStyle(.inline)
-
-                Divider()
-
-                Toggle("Yalnızca sınıra yakın olanlar", isOn: $showsOnlyAttention)
-            } label: {
-                Label("Görünüm", systemImage: "line.3.horizontal.decrease")
-            }
-            .help("Sıralama ve filtre")
-        }
-
         ToolbarItem(placement: .primaryAction) {
             Button {
                 Task { await store.syncLocalUsageAsync() }
@@ -148,6 +122,7 @@ struct MainWindowView: View {
             } label: {
                 Label("Sağlayıcı Ekle", systemImage: "plus")
             }
+            .disabled(store.loadFailed)
             .keyboardShortcut("n", modifiers: .command)
             .help("Sağlayıcı ekle (⌘N)")
         }
@@ -163,184 +138,175 @@ struct MainWindowView: View {
         }
     }
 
-    // MARK: Providers
-
-    private func providersSection(now: Date) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .firstTextBaseline) {
+    private func providersSection(rows: [ProviderUsage], summary: QuotaSummary, now: Date) -> some View {
+        let items = ProviderUsage.list(rows, filter: filter, order: order)
+        let canMove = order == .custom && filter == .all
+        return VStack(spacing: 12) {
+            HStack {
                 Text("Sağlayıcılar")
-                    .font(.system(size: 15, weight: .semibold))
-
+                    .font(.title3.weight(.semibold))
                 Spacer()
-
-                Text(updatedText(now: now))
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(.secondary)
-                    .contentTransition(.numericText())
-            }
-            .padding(.horizontal, 4)
-
-            let items = visibleSubscriptions
-            if items.isEmpty {
-                emptyState
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 28)
-                    .surface()
-            } else {
-                VStack(spacing: 0) {
-                    ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
-                        ProviderCardRow(
-                            subscription: item,
-                            now: now,
-                            canMoveUp: sortMode == .custom && store.canMove(id: item.id, by: -1),
-                            canMoveDown: sortMode == .custom && store.canMove(id: item.id, by: 1),
-                            onEdit: { editingSubscription = item },
-                            onDelete: { pendingDeletion = item },
-                            onToggleEnabled: { store.setEnabled(!item.isEnabled, id: item.id) },
-                            onSelectWindow: { store.setWindowType($0, id: item.id) },
-                            onMove: { offset in
-                                withAnimation(.snappy) {
-                                    store.move(id: item.id, by: offset)
-                                }
-                            }
-                        )
-
-                        if index < items.count - 1 {
-                            Divider()
-                                .padding(.leading, 70)
-                                .padding(.trailing, 18)
+                Picker("Filtre", selection: $filter) {
+                    ForEach(ProviderUsage.Filter.allCases, id: \.self) { option in
+                        if option == .offline, summary.outdatedCount > 0 {
+                            Text("\(option.rawValue) (\(summary.outdatedCount))")
+                        } else {
+                            Text(option.rawValue)
                         }
                     }
                 }
-                .surface()
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .fixedSize()
+                .help("Sınıra yakın filtresi herhangi bir dönemi %70 ve üzeri olanları gösterir.")
+                Menu {
+                    Picker("Sıralama", selection: $order) {
+                        ForEach(ProviderUsage.Order.allCases, id: \.self) { option in
+                            Text(option.rawValue)
+                        }
+                    }
+                    .pickerStyle(.inline)
+                } label: {
+                    Label("Sırala", systemImage: "arrow.up.arrow.down")
+                        .labelStyle(.iconOnly)
+                }
+                .menuStyle(.button)
+                .menuIndicator(.hidden)
+                .buttonStyle(.glass)
+                .help("Sıralama · \(order.rawValue)")
             }
-        }
-    }
+            .padding(.horizontal, 4)
 
-    @ViewBuilder
-    private var emptyState: some View {
-        if store.subscriptions.isEmpty {
-            ContentUnavailableView {
-                Label("Henüz sağlayıcı yok", systemImage: "gauge.with.dots.needle.33percent")
-            } description: {
-                Text("Claude Code, Codex, Antigravity veya OpenCode kotanızı izlemek için bir sağlayıcı ekleyin.")
-            } actions: {
-                Button("Sağlayıcı Ekle") { isAddingNew = true }
-                    .buttonStyle(.glassProminent)
+            if items.isEmpty {
+                ContentUnavailableView {
+                    Label(filter == .high ? "Sınıra yakın kota yok" : "Güncel olmayan kayıt yok",
+                          systemImage: "checkmark.circle")
+                } description: {
+                    Text(filter == .high ? "Okunan dönemlerde %70 eşiğine ulaşan kullanım yok." : "Tüm sağlayıcıları görmek için filtreyi kaldırın.")
+                } actions: {
+                    Button("Tümünü Göster") { filter = .all }
+                }
+                .padding()
+            } else {
+                VStack(spacing: 0) {
+                    ForEach(Array(items.enumerated()), id: \.element.id) { index, row in
+                        if index > 0 { Divider().padding(.horizontal, 18) }
+                        ProviderCardRow(
+                            row: row, now: now,
+                            canMoveUp: canMove && index > 0,
+                            canMoveDown: canMove && index < items.count - 1,
+                            onEdit: { editingSubscription = row.subscription },
+                            onDelete: { pendingDeletion = row.subscription },
+                            onToggleEnabled: { store.setEnabled(!row.subscription.isEnabled, id: row.id) },
+                            onSelectWindow: { store.setWindowType($0, id: row.id) },
+                            onMove: { offset in
+                                withAnimation(reduceMotion ? nil : .snappy) {
+                                    store.move(id: row.id, by: offset)
+                                }
+                            }
+                        )
+                    }
+                }
+                .background(.background.opacity(0.65), in: .rect(cornerRadius: 19))
+                .overlay { RoundedRectangle(cornerRadius: 19).strokeBorder(.quaternary, lineWidth: 0.5) }
             }
-        } else {
-            ContentUnavailableView {
-                Label("Sınıra yakın sağlayıcı yok", systemImage: "checkmark.circle")
-            } description: {
-                Text("Tüm kotalar %70'in altında.")
-            } actions: {
-                Button("Tümünü Göster") { showsOnlyAttention = false }
-                    .buttonStyle(.glass)
-            }
-        }
-    }
 
-    private func updatedText(now: Date) -> String {
-        if store.isSyncing { return "Kotalar okunuyor…" }
-        let seconds = now.timeIntervalSince(store.lastRefreshedAt)
-        if seconds < 60 { return "Az önce güncellendi" }
-        let minutes = Int(seconds / 60)
-        if minutes < 60 { return "\(minutes) dk önce güncellendi" }
-        return "Son güncelleme \(store.lastRefreshedAt.formatted(date: .omitted, time: .shortened))"
+            HStack {
+                Text(store.statusText(now: now))
+                Spacer()
+                if let average = summary.average {
+                    Text("Ana kota ortalaması %\(average)")
+                        .help("Okunabilen ve takip edilen ana kotaların ortalaması")
+                }
+                if order != .custom { Text("· \(order.rawValue)") }
+            }
+            .font(.callout)
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 5)
+        }
     }
 }
 
-// MARK: - Overview
-
-/// En yüksek kullanımı halka ile, durumu tek cümleyle anlatan özet kartı.
 private struct OverviewCard: View {
-    let store: SubscriptionStore
+    let summary: QuotaSummary
     let now: Date
-
-    private static let turkish = Locale(identifier: "tr_TR")
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        let peak = UsageOverview.peak(in: store.activeSubscriptions, now: now)
-        let ratio = peak?.period.ratio ?? 0
+        let peak = summary.peak?.peak
+        let ratio = peak?.ratio ?? 0
+        HStack(spacing: 21) {
+            UsageRing(ratio: ratio, lineWidth: 9) {
+                Text(peak.map { AISubscription.percentText($0.percentage) } ?? "—")
+                    .numericStyle(size: 25)
+                    .contentTransition(.numericText())
+            }
+            .frame(width: 96, height: 96)
+            .animation(reduceMotion ? nil : .smooth, value: ratio)
+            .accessibilityLabel("En yüksek kullanım")
+            .accessibilityValue(peak.map { AISubscription.percentText($0.percentage) } ?? "Bilinmiyor")
 
-        HStack(alignment: .center, spacing: 24) {
-            UsageRing(ratio: ratio, lineWidth: 10) {
-                VStack(spacing: 0) {
-                    Text(AISubscription.percentText(peak?.period.percentage ?? 0))
-                        .numericStyle(size: 26)
-                        .contentTransition(.numericText())
-                    Text("en yüksek")
-                        .font(.system(size: 10.5))
+            VStack(alignment: .leading, spacing: 6) {
+                Text("En yüksek kullanım")
+                    .font(.callout.weight(.medium))
+                    .foregroundStyle(.secondary)
+                if let row = summary.peak, let period = row.peak {
+                    HStack(spacing: 8) {
+                        Text(row.subscription.providerName)
+                            .font(.system(size: 23, weight: .semibold))
+                            .lineLimit(1)
+                        if let freshness = row.freshness {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .symbolRenderingMode(.multicolor)
+                                .help(freshness)
+                                .accessibilityLabel(freshness)
+                        }
+                    }
+                    Text("\(period.shortLabel) · %\(100 - period.percentage) kaldı")
+                        .lineLimit(2)
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text(summary.trackedCount == 0 ? "Takip kapalı" : "Kota verisi yok")
+                        .font(.title2.weight(.semibold))
+                    Text(summary.trackedCount == 0 ? "Satır menüsünden takibi açın." : "Yenilemek için ⌘R’ye basın.")
                         .foregroundStyle(.secondary)
                 }
             }
-            .frame(width: 112, height: 112)
-            .animation(.smooth, value: ratio)
+            .frame(maxWidth: .infinity, alignment: .leading)
 
-            VStack(alignment: .leading, spacing: 14) {
-                VStack(alignment: .leading, spacing: 5) {
-                    Text(headline)
-                        .font(.system(size: 20, weight: .semibold))
-                    Text(detail(peak: peak))
-                        .font(.system(size: 13))
+            Divider().frame(height: 78)
+            VStack(alignment: .leading, spacing: 7) {
+                Label("Sıradaki yenilenme", systemImage: "clock.arrow.circlepath")
+                    .font(.callout.weight(.medium))
+                    .foregroundStyle(.secondary)
+                if let next = summary.next, let period = next.nextReset, let date = period.resetsAt,
+                   let duration = AISubscription.durationPhrase(until: date, now: now) {
+                    Text(duration)
+                        .numericStyle(size: 22)
+                        .help(date.formatted(date: .abbreviated, time: .shortened))
+                    Text("\(next.subscription.providerName) · \(period.shortLabel)")
                         .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-
-                HStack(spacing: 0) {
-                    stat(title: "Ortalama", value: AISubscription.percentText(store.averageUsagePercentage))
-                    statDivider
-                    stat(title: "İzlenen", value: "\(store.activeSubscriptions.count)")
-                    statDivider
-                    stat(title: "Sıradaki yenilenme", value: nextResetText)
+                        .lineLimit(2)
+                } else {
+                    Text("Zamanı bilinmiyor").font(.headline)
                 }
             }
-
-            Spacer(minLength: 0)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
         .padding(22)
-        .surface()
-    }
-
-    private var headline: String {
-        UsageOverview.headline(for: store.activeSubscriptions, now: now)
-    }
-
-    private func detail(peak: (subscription: AISubscription, period: QuotaPeriod)?) -> String {
-        UsageOverview.detail(peak: peak, now: now)
-    }
-
-    private var nextResetText: String {
-        guard let next = UsageOverview.nextReset(in: store.activeSubscriptions, now: now),
-              let phrase = AISubscription.durationPhrase(until: next, now: now) else {
-            return "—"
+        .background {
+            if let peak {
+                RadialGradient(colors: [UsageTone.color(for: peak.severity).opacity(0.13), .clear],
+                               center: .leading, startRadius: 0, endRadius: 340)
+                    .clipShape(.rect(cornerRadius: 24))
+            }
         }
-        return phrase
-    }
-
-    private func stat(title: String, value: String) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(title)
-                .font(.system(size: 11))
-                .foregroundStyle(.secondary)
-            Text(value)
-                .numericStyle(size: 15, weight: .medium)
-                .contentTransition(.numericText())
-        }
-        .padding(.trailing, 18)
-    }
-
-    private var statDivider: some View {
-        Divider()
-            .frame(height: 28)
-            .padding(.trailing, 18)
+        .glassEffect(.regular, in: .rect(cornerRadius: 24))
     }
 }
 
-// MARK: - Provider row
-
 private struct ProviderCardRow: View {
-    let subscription: AISubscription
+    let row: ProviderUsage
     let now: Date
     let canMoveUp: Bool
     let canMoveDown: Bool
@@ -350,81 +316,76 @@ private struct ProviderCardRow: View {
     let onSelectWindow: (SubscriptionWindowType) -> Void
     let onMove: (Int) -> Void
 
-    @State private var isHovered = false
-
+    private var subscription: AISubscription { row.subscription }
     private var windowChoices: [SubscriptionWindowType] {
         guard subscription.dataSource == .localAuto else { return [] }
-        switch subscription.effectiveProviderKey {
-        case LocalProviderKey.claudeCode.rawValue, LocalProviderKey.codex.rawValue:
-            return [.fiveHour, .weekly]
-        case LocalProviderKey.opencode.rawValue:
-            return [.fiveHour, .weekly, .monthly]
-        default:
-            return []
-        }
+        return LocalProviderKey(rawValue: subscription.effectiveProviderKey)?.selectableWindows ?? []
     }
 
     var body: some View {
-        HStack(alignment: .top, spacing: 14) {
-            ProviderIcon(subscription: subscription, size: 38)
-                .saturation(subscription.isEnabled ? 1 : 0)
-
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(alignment: .center, spacing: 10) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: 6) {
-                            Text(subscription.providerName)
-                                .font(.system(size: 14, weight: .semibold))
-                                .lineLimit(1)
-
-                            if subscription.dataSource != .localAuto {
-                                Tag(text: "Manuel")
-                            }
-                            if !subscription.isEnabled {
-                                Tag(text: "Menü çubuğunda gizli")
-                            }
+        HStack(spacing: 18) {
+            HStack(spacing: 12) {
+                ProviderIcon(subscription: subscription, size: 38)
+                    .saturation(subscription.isEnabled ? 1 : 0)
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 5) {
+                        Text(subscription.providerName)
+                            .font(.system(size: 14, weight: .semibold))
+                            .lineLimit(1)
+                            .help(subscription.providerName)
+                        if !subscription.isEnabled {
+                            Image(systemName: "eye.slash").accessibilityLabel("Gizli")
                         }
-
-                        Text(subscription.secondaryLine)
-                            .font(.system(size: 12))
+                    }
+                    if let freshness = row.freshness {
+                        Label(freshness, systemImage: "exclamationmark.circle")
+                            .labelStyle(CompactLabelStyle())
+                            .lineLimit(2)
+                            .font(.caption)
+                            .help(freshness)
+                    } else {
+                        Text(subscription.dataSource == .localAuto ? subscription.detailNote ?? "Otomatik" : "Manuel · \(subscription.baseSecondaryLine)")
+                            .font(.callout)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                     }
-
-                    Spacer(minLength: 12)
-
-                    VStack(alignment: .trailing, spacing: 2) {
-                        Text(subscription.percentText)
-                            .numericStyle(size: 22)
-                            .foregroundStyle(UsageTone.textStyle(for: subscription.severity))
-                            .contentTransition(.numericText())
-                        if let sentence = subscription.resetSentence(relativeTo: now) {
-                            Text(sentence)
-                                .font(.system(size: 11))
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                        }
-                    }
-
-                    actionsMenu
-                }
-
-                UsageBar(ratio: subscription.usageRatio, height: 7)
-                    .animation(.smooth, value: subscription.usageRatio)
-
-                let metrics = subscription.displayMetrics
-                if !metrics.isEmpty {
-                    MetricStrip(metrics: metrics)
                 }
             }
+            .frame(width: 166, alignment: .leading)
+            if row.periods.isEmpty {
+                Text("Kullanım bilgisi alınamadı")
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                LazyVGrid(columns: columns, spacing: 14) {
+                    ForEach(Array(row.periods.enumerated()), id: \.offset) { _, period in
+                        if let window = period.window, period.name == nil, windowChoices.contains(window) {
+                            Button { onSelectWindow(window) } label: {
+                                PeriodMeter(period: period, now: now, pinned: period == row.primary)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityAddTraits(period == row.primary ? .isSelected : [])
+                            .help("Ana kota olarak seç · \(period.shortLabel)")
+                        } else {
+                            PeriodMeter(period: period, now: now, pinned: false)
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity)
+            }
+            actionsMenu
         }
+        .frame(maxWidth: .infinity)
         .padding(.horizontal, 18)
         .padding(.vertical, 16)
-        .opacity(subscription.isEnabled ? 1 : 0.62)
         .contentShape(Rectangle())
-        .onHover { isHovered = $0 }
         .contextMenu { menuItems }
         .onTapGesture(count: 2, perform: onEdit)
+    }
+
+    private var columns: [GridItem] {
+        Array(repeating: GridItem(.flexible(), spacing: 20, alignment: .topLeading),
+              count: min(3, row.periods.count))
     }
 
     private var actionsMenu: some View {
@@ -440,7 +401,7 @@ private struct ProviderCardRow: View {
         .buttonBorderShape(.circle)
         .menuIndicator(.hidden)
         .fixedSize()
-        .opacity(isHovered ? 1 : 0.55)
+        .accessibilityLabel("\(subscription.providerName) işlemleri")
         .help("Diğer işlemler")
     }
 
@@ -463,7 +424,7 @@ private struct ProviderCardRow: View {
         }
 
         Button(
-            subscription.isEnabled ? "Menü çubuğunda gizle" : "Menü çubuğunda göster",
+            subscription.isEnabled ? "Menü çubuğunda ve widget’ta gizle" : "Menü çubuğunda ve widget’ta göster",
             systemImage: subscription.isEnabled ? "eye.slash" : "eye",
             action: onToggleEnabled
         )
@@ -481,274 +442,51 @@ private struct ProviderCardRow: View {
     }
 }
 
-private struct Tag: View {
-    let text: String
+private struct PeriodMeter: View {
+    let period: QuotaPeriod
+    let now: Date
+    let pinned: Bool
 
     var body: some View {
-        Text(text)
-            .font(.system(size: 10.5, weight: .medium))
-            .foregroundStyle(.secondary)
-            .padding(.horizontal, 6)
-            .padding(.vertical, 1.5)
-            .background(Capsule(style: .continuous).fill(.quaternary))
-    }
-}
-
-// MARK: - Surface
-
-extension View {
-    /// İçerik kartları için Liquid Glass yüzey.
-    func surface(cornerRadius: CGFloat = 20) -> some View {
-        glassEffect(.regular, in: .rect(cornerRadius: cornerRadius))
-    }
-}
-
-// MARK: - Editor
-
-/// Sağlayıcı ekleme ve düzenleme sayfası (Sistem Ayarları düzeninde form).
-private struct SubscriptionEditorSheet: View {
-    private struct QuickTemplate: Identifiable {
-        let id: String
-        let key: LocalProviderKey
-        let name: String
-        let subtitle: String
-        let icon: String
-        let window: SubscriptionWindowType
-        var detail: String = ""
-    }
-
-    private static let autoTemplates: [QuickTemplate] = [
-        QuickTemplate(id: "claude_code", key: .claudeCode, name: "Claude Code", subtitle: "", icon: "sparkles", window: .weekly, detail: "Anthropic · 5 saatlik ve haftalık kota"),
-        QuickTemplate(id: "antigravity", key: .antigravity, name: "Antigravity", subtitle: "", icon: "atom", window: .fiveHour, detail: "Google · Gemini ve Claude/GPT kotası"),
-        QuickTemplate(id: "codex", key: .codex, name: "Codex", subtitle: "", icon: "terminal", window: .weekly, detail: "OpenAI · 5 saatlik ve haftalık kota"),
-        QuickTemplate(id: "opencode", key: .opencode, name: "OpenCode", subtitle: "", icon: "chevron.left.forwardslash.chevron.right", window: .monthly, detail: "OpenCode Go · 5 saatlik, haftalık ve aylık")
-    ]
-
-    private static let manualPresets: [QuickTemplate] = [
-        QuickTemplate(id: "cursor", key: .custom, name: "Cursor", subtitle: "Pro Plan", icon: "cursorarrow.rays", window: .monthly),
-        QuickTemplate(id: "copilot", key: .custom, name: "GitHub Copilot", subtitle: "Premium istekler", icon: "chevron.left.forwardslash.chevron.right", window: .monthly),
-        QuickTemplate(id: "windsurf", key: .custom, name: "Windsurf", subtitle: "Pro Plan", icon: "wind", window: .monthly),
-        QuickTemplate(id: "deepseek", key: .custom, name: "DeepSeek", subtitle: "API", icon: "cpu", window: .monthly)
-    ]
-
-    private static let simpleWindows: [SubscriptionWindowType] = [.fiveHour, .daily, .weekly, .monthly]
-
-    @Environment(\.dismiss) private var dismiss
-
-    let existingSubscription: AISubscription?
-    let onSave: (AISubscription) -> Void
-
-    @State private var dataSource: SubscriptionDataSource
-    @State private var providerKey: LocalProviderKey
-    @State private var providerName: String
-    @State private var subtitle: String
-    @State private var iconName: String
-    @State private var windowType: SubscriptionWindowType
-    @State private var usedPercentage: Double
-    @State private var isEnabled: Bool
-
-    init(subscription: AISubscription?, onSave: @escaping (AISubscription) -> Void) {
-        self.existingSubscription = subscription
-        self.onSave = onSave
-
-        if let sub = subscription {
-            _dataSource = State(initialValue: sub.dataSource == .localAuto ? .localAuto : .manual)
-            _providerKey = State(initialValue: LocalProviderKey(rawValue: sub.providerKey) ?? .custom)
-            _providerName = State(initialValue: sub.providerName)
-            _subtitle = State(initialValue: sub.dataSource == .localAuto ? "" : sub.subtitle)
-            _iconName = State(initialValue: sub.iconName)
-            _windowType = State(initialValue: sub.windowType)
-            _usedPercentage = State(initialValue: Double(sub.usagePercentage))
-            _isEnabled = State(initialValue: sub.isEnabled)
-        } else {
-            let first = Self.autoTemplates[0]
-            _dataSource = State(initialValue: .localAuto)
-            _providerKey = State(initialValue: first.key)
-            _providerName = State(initialValue: first.name)
-            _subtitle = State(initialValue: "")
-            _iconName = State(initialValue: first.icon)
-            _windowType = State(initialValue: first.window)
-            _usedPercentage = State(initialValue: 25)
-            _isEnabled = State(initialValue: true)
-        }
-    }
-
-    private var trimmedName: String {
-        providerName.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    private var previewSubscription: AISubscription {
-        let isAuto = dataSource == .localAuto
-        let existing = existingSubscription
-        let keepsLiveValues = isAuto && existing?.dataSource == .localAuto && existing?.providerKey == providerKey.rawValue
-        return AISubscription(
-            id: existing?.id ?? UUID(),
-            providerKey: isAuto ? providerKey.rawValue : LocalProviderKey.custom.rawValue,
-            providerName: trimmedName.isEmpty ? "Sağlayıcı" : trimmedName,
-            subtitle: keepsLiveValues ? (existing?.subtitle ?? "") : subtitle,
-            iconName: iconName,
-            windowType: windowType,
-            usedAmount: isAuto ? (keepsLiveValues ? (existing?.usedAmount ?? 0) : 0) : usedPercentage.rounded(),
-            totalLimit: 100,
-            unitLabel: "%",
-            resetsAt: keepsLiveValues ? existing?.resetsAt : nil,
-            resetDescription: windowType.displayName,
-            dataSource: dataSource,
-            isEnabled: isEnabled,
-            sortOrder: existing?.sortOrder ?? 0,
-            lastUpdated: Date()
-        )
-    }
-
-    var body: some View {
-        VStack(spacing: 0) {
-            Form {
-                Section("Önizleme") {
-                    ProviderSummaryRow(subscription: previewSubscription)
-                        .padding(.vertical, 4)
-                }
-
-                Section {
-                    Picker("Takip", selection: $dataSource) {
-                        Text("Otomatik").tag(SubscriptionDataSource.localAuto)
-                        Text("Manuel").tag(SubscriptionDataSource.manual)
-                    }
-                    .pickerStyle(.segmented)
-                } footer: {
-                    Text(
-                        dataSource == .localAuto
-                            ? "Kullanım, bu Mac'teki aracın kendi kayıtlarından kendiliğinden okunur."
-                            : "Kullanımı siz girersiniz; istediğiniz zaman güncelleyebilirsiniz."
-                    )
-                    .foregroundStyle(.secondary)
-                }
-
-                if dataSource == .localAuto {
-                    Section("Servis") {
-                        ForEach(Self.autoTemplates) { template in
-                            autoTemplateRow(template)
-                        }
-                    }
-                } else {
-                    Section("Servis") {
-                        TextField("Ad", text: $providerName, prompt: Text("Örn. Cursor"))
-                        TextField("Plan", text: $subtitle, prompt: Text("İsteğe bağlı"))
-                        LabeledContent("Hazır şablon") {
-                            Menu("Seç") {
-                                ForEach(Self.manualPresets) { preset in
-                                    Button(preset.name) { applyTemplate(preset) }
-                                }
-                            }
-                            .fixedSize()
-                        }
-                    }
-
-                    Section("Kullanım") {
-                        LabeledContent("Kullanılan") {
-                            Text(AISubscription.percentText(Int(usedPercentage.rounded())))
-                                .monospacedDigit()
-                                .foregroundStyle(UsageTone.textStyle(forRatio: usedPercentage / 100))
-                        }
-                        Slider(value: $usedPercentage, in: 0...100, step: 1)
-                            .labelsHidden()
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .firstTextBaseline, spacing: 3) {
+                ViewThatFits(in: .horizontal) {
+                    Text(period.shortLabel).fixedSize()
+                    if period.name == nil, let window = period.window {
+                        Text(window.shortLabel)
+                    } else {
+                        Text(period.shortLabel).lineLimit(2)
                     }
                 }
-
-                Section {
-                    Picker("Kota dönemi", selection: $windowType) {
-                        ForEach(Self.simpleWindows) { type in
-                            Text(type.displayName).tag(type)
-                        }
-                    }
-                    Toggle("Menü çubuğunda ve widget'ta göster", isOn: $isEnabled)
-                }
-            }
-            .formStyle(.grouped)
-            .scrollBounceBehavior(.basedOnSize)
-            .onChange(of: dataSource) { _, newValue in
-                if newValue == .localAuto {
-                    let match = Self.autoTemplates.first { $0.key == providerKey } ?? Self.autoTemplates[0]
-                    applyTemplate(match)
-                } else if Self.autoTemplates.contains(where: { $0.name == providerName }) {
-                    applyTemplate(Self.manualPresets[0])
-                }
-            }
-
-            HStack {
-                Spacer()
-                Button("Vazgeç", role: .cancel) { dismiss() }
-                    .keyboardShortcut(.cancelAction)
-                Button(existingSubscription == nil ? "Ekle" : "Kaydet") { save() }
-                    .buttonStyle(.borderedProminent)
-                    .keyboardShortcut(.defaultAction)
-                    .disabled(trimmedName.isEmpty)
-            }
-            .controlSize(.large)
-            .padding(.horizontal, 20)
-            .padding(.bottom, 18)
-            .padding(.top, 4)
-        }
-        .frame(width: 480, height: dataSource == .localAuto ? 600 : 640)
-    }
-
-    private func autoTemplateRow(_ template: QuickTemplate) -> some View {
-        let isSelected = providerKey == template.key
-        return Button {
-            applyTemplate(template)
-        } label: {
-            HStack(spacing: 10) {
-                ProviderIcon(key: template.key.rawValue, name: template.name, fallbackSymbol: template.icon, size: 26)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(template.name)
-                    Text(template.detail)
-                        .font(.system(size: 11))
+                .font(.callout.weight(.medium))
+                if pinned {
+                    Image(systemName: "pin.fill")
+                        .font(.system(size: 9))
                         .foregroundStyle(.secondary)
+                        .accessibilityLabel("Ana kota")
                 }
-                Spacer()
-                if isSelected {
-                    Image(systemName: "checkmark")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(.tint)
-                }
+                Spacer(minLength: 0)
+                Text(AISubscription.percentText(period.percentage))
+                    .numericStyle(size: 16)
+                    .fixedSize()
             }
-            .contentShape(Rectangle())
+            UsageBar(ratio: period.ratio, height: 5)
+                .accessibilityHidden(true)
+            if let date = period.resetsAt, let duration = AISubscription.durationPhrase(until: date, now: now) {
+                Label(duration, systemImage: "arrow.clockwise")
+                    .labelStyle(CompactLabelStyle())
+                    .help(date.formatted(date: .abbreviated, time: .shortened))
+                    .accessibilityLabel("\(duration) sonra yenilenir")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else {
+                Text("Yenilenme belirsiz")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
         }
-        .buttonStyle(.plain)
-    }
-
-    private func applyTemplate(_ template: QuickTemplate) {
-        providerKey = template.key
-        providerName = template.name
-        subtitle = template.subtitle
-        iconName = template.icon
-        windowType = template.window
-    }
-
-    private func save() {
-        let trimmedSubtitle = subtitle.trimmingCharacters(in: .whitespacesAndNewlines)
-        let isAuto = dataSource == .localAuto
-        let resolvedKey = isAuto ? providerKey.rawValue : AISubscription.inferProviderKey(from: trimmedName)
-        let existing = existingSubscription
-        let keepsLiveValues = isAuto && existing?.dataSource == .localAuto && existing?.providerKey == providerKey.rawValue
-
-        let item = AISubscription(
-            id: existing?.id ?? UUID(),
-            providerKey: resolvedKey,
-            providerName: trimmedName,
-            subtitle: isAuto ? (keepsLiveValues ? (existing?.subtitle ?? "") : "") : trimmedSubtitle,
-            iconName: iconName,
-            windowType: windowType,
-            usedAmount: isAuto ? (keepsLiveValues ? (existing?.usedAmount ?? 0) : 0) : usedPercentage.rounded(),
-            totalLimit: 100,
-            unitLabel: "%",
-            resetsAt: keepsLiveValues ? existing?.resetsAt : nil,
-            resetDescription: windowType.displayName,
-            dataSource: dataSource,
-            isEnabled: isEnabled,
-            sortOrder: existing?.sortOrder ?? 0,
-            lastUpdated: Date()
-        )
-        onSave(item)
-        dismiss()
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .combine)
+        .help(period.shortLabel)
     }
 }

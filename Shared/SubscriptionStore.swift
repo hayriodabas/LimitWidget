@@ -34,42 +34,30 @@ struct SubscriptionRepository: Sendable {
 
     /// Diskten abonelik listesini okur; dosya yoksa nil döner.
     func load() throws -> [AISubscription]? {
+        let data: Data
+        do {
+            data = try Data(contentsOf: fileURL)
+        } catch CocoaError.fileReadNoSuchFile {
+            return nil
+        }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-
-        if FileManager.default.fileExists(atPath: fileURL.path),
-           let data = try? Data(contentsOf: fileURL),
-           let items = try? decoder.decode([AISubscription].self, from: data) {
-            return items
+        let items = try decoder.decode([AISubscription].self, from: data)
+        guard Set(items.map(\.id)).count == items.count else {
+            throw CocoaError(.fileReadCorruptFile)
         }
-
-        if fileURL == Self.defaultFileURL() {
-            let fallbackURL = Self.widgetContainerFileURL()
-            if FileManager.default.fileExists(atPath: fallbackURL.path),
-               let data = try? Data(contentsOf: fallbackURL),
-               let items = try? decoder.decode([AISubscription].self, from: data) {
-                return items
-            }
-        }
-        return nil
+        return items
     }
 
-    /// Diskten okur; dosya yoksa, Adım 1 şablonuysa veya eski sezgisel birimlerden kalmışsa günceller.
-    func loadOrSeed(now: Date = Date()) -> [AISubscription] {
-        if let existing = try? load(), !existing.isEmpty {
-            if Self.isLegacyStep1Sample(existing) {
-                let updatedDefaults = AISubscription.makeDefaultSubscriptions(now: now)
-                try? save(updatedDefaults)
-                return updatedDefaults
-            }
+    /// Yalnızca eksik dosya veya tanınan eski şablon ilk kurulumu tetikler.
+    func loadOrSeed(now: Date = Date()) throws -> [AISubscription] {
+        if let existing = try load(), !Self.isLegacyStep1Sample(existing) {
             let upgraded = Self.upgradeHeuristicDefaultsIfNeeded(existing, now: now)
-            if upgraded.didUpgrade {
-                try? save(upgraded.items)
-            }
+            if upgraded.didUpgrade { try save(upgraded.items) }
             return upgraded.items.sorted { $0.sortOrder < $1.sortOrder }
         }
         let defaults = AISubscription.makeDefaultSubscriptions(now: now)
-        try? save(defaults)
+        try save(defaults)
         return defaults
     }
 
@@ -185,11 +173,11 @@ struct SubscriptionRepository: Sendable {
 @MainActor
 @Observable
 final class SubscriptionStore {
-    var subscriptions: [AISubscription]
+    private(set) var subscriptions: [AISubscription] = []
     var themeMode: AppThemeMode
-    var lastRefreshedAt: Date
-    var isSyncing = false
-    var lastErrorMessage: String?
+    private(set) var loadFailed = false
+    private(set) var isSyncing = false
+    private(set) var lastErrorMessage: String?
 
     private let repository: SubscriptionRepository
     private let collector: LocalUsageCollector
@@ -205,9 +193,19 @@ final class SubscriptionStore {
         self.repository = repository
         self.collector = collector
         self.onDidPersist = onDidPersist
-        self.subscriptions = repository.loadOrSeed()
         self.themeMode = repository.loadThemeMode()
-        self.lastRefreshedAt = Date()
+        loadSubscriptions()
+    }
+
+    private func loadSubscriptions() {
+        do {
+            subscriptions = try repository.loadOrSeed()
+            loadFailed = false
+            lastErrorMessage = nil
+        } catch {
+            loadFailed = true
+            lastErrorMessage = "Sağlayıcı listesi okunamadı. Kayıt dosyası korunuyor."
+        }
     }
 
     func setThemeMode(_ mode: AppThemeMode) {
@@ -236,30 +234,20 @@ final class SubscriptionStore {
         activeSubscriptions.compactMap { $0.peakPeriod()?.percentage }.max() ?? 0
     }
 
-    /// En dolu dönemi kritik (%90+) olan abonelik sayısı.
-    var criticalCount: Int {
-        activeSubscriptions.filter { $0.peakSeverity() == .critical }.count
-    }
-
-    /// En dolu dönemi uyarı (%70-%89) seviyesindeki abonelik sayısı.
-    var warningCount: Int {
-        activeSubscriptions.filter { $0.peakSeverity() == .warning }.count
-    }
-
-    /// Ortalama doluluk yüzdesi.
-    var averageUsagePercentage: Int {
-        guard !activeSubscriptions.isEmpty else { return 0 }
-        let total = activeSubscriptions.reduce(0) { $0 + $1.usagePercentage }
-        return total / activeSubscriptions.count
-    }
-
-    func reload() {
-        subscriptions = repository.loadOrSeed()
-        syncLocalUsage()
+    func statusText(now: Date) -> String {
+        if loadFailed { return "Liste okunamadı" }
+        if isSyncing { return "Kotalar okunuyor…" }
+        let automatic = activeSubscriptions.filter { $0.dataSource == .localAuto }
+        guard !automatic.isEmpty else { return subscriptions.isEmpty ? "Sağlayıcı yok" : "Otomatik takip yok" }
+        let outdated = automatic.count { $0.freshnessNote(relativeTo: now) != nil }
+        if outdated > 0 { return "\(outdated) sağlayıcı güncel değil" }
+        guard let last = automatic.compactMap(\.valueMeasuredAt).max() else { return "İlk okuma bekleniyor" }
+        return "Son okuma · \(AISubscription.agePhrase(since: last, now: now))"
     }
 
     /// Yerel araç loglarından ve veritabanlarından kullanım verilerini senkron okur.
     func syncLocalUsage(now: Date = Date()) {
+        guard !loadFailed else { return }
         subscriptions = collector.refresh(subscriptions, now: now)
         persist()
     }
@@ -268,19 +256,36 @@ final class SubscriptionStore {
     /// `force` false ise (otomatik tur) ağır CLI sorguları sağlayıcı başına en kısa aralıkla sınırlanır;
     /// kullanıcının başlattığı yenilemeler varsayılan olarak her kaynağı yeniden okur.
     func syncLocalUsageAsync(now: Date = Date(), force: Bool = true) async {
+        if loadFailed { loadSubscriptions() }
+        guard !loadFailed else { return }
+        guard subscriptions.contains(where: { $0.dataSource == .localAuto }) else {
+            if lastErrorMessage != nil { persist() }
+            return
+        }
         guard !isSyncing else {
-            needsResync = true
+            if force { needsResync = true }
             return
         }
         isSyncing = true
         defer { isSyncing = false }
 
-        let snapshot = subscriptions
-        let collector = self.collector
-        let refreshed = await Task.detached(priority: .utility) {
-            collector.refresh(snapshot, now: now, force: force)
-        }.value
+        var readAt = now
+        var forceNext = force
+        repeat {
+            needsResync = false
+            let snapshot = subscriptions
+            let collector = self.collector
+            let refreshed = await Task.detached(priority: .utility) { [readAt, forceNext] in
+                collector.refresh(snapshot, now: readAt, force: forceNext)
+            }.value
+            merge(refreshed, from: snapshot)
+            persist()
+            readAt = Date()
+            forceNext = true
+        } while needsResync
+    }
 
+    private func merge(_ refreshed: [AISubscription], from snapshot: [AISubscription]) {
         let refreshedByID = Dictionary(uniqueKeysWithValues: refreshed.map { ($0.id, $0) })
         let snapshotByID = Dictionary(uniqueKeysWithValues: snapshot.map { ($0.id, $0) })
         for index in subscriptions.indices {
@@ -291,33 +296,18 @@ final class SubscriptionStore {
                 continue
             }
             // Ölçüm sürerken kullanıcı sağlayıcıyı veya dönemini değiştirdiyse eski ölçümü yazma; yeniden ölç.
-            guard before.providerKey == current.providerKey,
+            guard before.dataSource == current.dataSource,
+                  before.effectiveProviderKey == current.effectiveProviderKey,
                   before.windowType == current.windowType else {
                 needsResync = true
                 continue
             }
-            var merged = current
-            merged.usedAmount = measured.usedAmount
-            merged.totalLimit = measured.totalLimit
-            merged.unitLabel = measured.unitLabel
-            merged.resetsAt = measured.resetsAt
-            merged.resetDescription = measured.resetDescription
-            merged.subtitle = measured.subtitle
-            merged.lastUpdated = measured.lastUpdated
-            merged.readStatus = measured.readStatus
-            merged.lastLiveReadAt = measured.lastLiveReadAt
-            merged.valueMeasuredAt = measured.valueMeasuredAt
-            merged.liveSnapshot = measured.liveSnapshot
-            merged.displayWindow = measured.displayWindow
-            merged.displayedReadings = measured.displayedReadings
+            var merged = measured
+            merged.sortOrder = current.sortOrder
+            merged.isEnabled = current.isEnabled
+            merged.providerName = current.providerName
+            merged.iconName = current.iconName
             subscriptions[index] = merged
-        }
-        persist()
-
-        if needsResync {
-            needsResync = false
-            isSyncing = false
-            await syncLocalUsageAsync()
         }
     }
 
@@ -325,17 +315,18 @@ final class SubscriptionStore {
     func startAutoSync(interval: TimeInterval = 60) {
         autoSyncTask?.cancel()
         autoSyncTask = Task { [weak self] in
-            guard let self else { return }
-            await self.syncLocalUsageAsync(force: true)
-            while !Task.isCancelled {
+            guard !Task.isCancelled else { return }
+            await self?.syncLocalUsageAsync(force: true)
+            while !Task.isCancelled, self != nil {
                 try? await Task.sleep(for: .seconds(interval))
                 guard !Task.isCancelled else { break }
-                await self.syncLocalUsageAsync(force: false)
+                await self?.syncLocalUsageAsync(force: false)
             }
         }
     }
 
     func add(_ subscription: AISubscription) {
+        guard !loadFailed, !subscriptions.contains(where: { $0.id == subscription.id }) else { return }
         var newItem = subscription
         newItem.sortOrder = (subscriptions.map(\.sortOrder).max() ?? -1) + 1
         newItem.lastUpdated = Date()
@@ -350,11 +341,24 @@ final class SubscriptionStore {
         guard let index = subscriptions.firstIndex(where: { $0.id == subscription.id }) else {
             return
         }
+        let current = subscriptions[index]
         var updated = subscription
-        updated.lastUpdated = Date()
+        if current.dataSource == .localAuto, updated.dataSource == .localAuto,
+           current.effectiveProviderKey == updated.effectiveProviderKey {
+            // Form açıkken tamamlanan okumayı, formun eski kopyasıyla ezme.
+            updated = current.selectingWindow(subscription.windowType)
+            updated.providerName = subscription.providerName
+            updated.iconName = subscription.iconName
+            updated.isEnabled = subscription.isEnabled
+        } else {
+            updated.lastUpdated = Date()
+        }
+        updated.sortOrder = current.sortOrder
         subscriptions[index] = updated
         persist()
-        if updated.dataSource == .localAuto {
+        if updated.dataSource == .localAuto,
+           current.dataSource != .localAuto || current.effectiveProviderKey != updated.effectiveProviderKey
+           || updated.readStatus != .live || updated.displayWindow != updated.windowType {
             Task { await syncLocalUsageAsync() }
         }
     }
@@ -366,6 +370,7 @@ final class SubscriptionStore {
     }
 
     func resetToDefaults() {
+        guard !loadFailed else { return }
         subscriptions = AISubscription.makeDefaultSubscriptions()
         persist()
         Task { await syncLocalUsageAsync() }
@@ -376,22 +381,6 @@ final class SubscriptionStore {
         subscriptions.sorted { $0.sortOrder < $1.sortOrder }
     }
 
-    /// En dolu dönemi taşıyan etkin abonelik (tüm dönemler sayılır).
-    var peakSubscription: AISubscription? {
-        UsageOverview.peak(in: activeSubscriptions)?.subscription
-    }
-
-    /// Yenilenmesi en yakın olan etkin abonelik.
-    func nextResettingSubscription(now: Date = Date()) -> AISubscription? {
-        activeSubscriptions
-            .compactMap { item -> (AISubscription, Date)? in
-                guard let date = item.resetsAt, date > now else { return nil }
-                return (item, date)
-            }
-            .min { $0.1 < $1.1 }?
-            .0
-    }
-
     /// Menü çubuğu ve widget'ta gösterimi açar/kapatır (yeniden ölçüm yapmadan).
     func setEnabled(_ isEnabled: Bool, id: UUID) {
         guard let index = subscriptions.firstIndex(where: { $0.id == id }) else { return }
@@ -399,12 +388,16 @@ final class SubscriptionStore {
         persist()
     }
 
-    /// Ana kota dönemini değiştirir ve yalnız bu sağlayıcıyı arka planda yeniden okur.
+    /// Ana kota dönemini değiştirir ve bilinen okumayı hemen gösterir.
     func setWindowType(_ windowType: SubscriptionWindowType, id: UUID) {
         guard let index = subscriptions.firstIndex(where: { $0.id == id }) else { return }
-        subscriptions[index].windowType = windowType
+        guard subscriptions[index].windowType != windowType else { return }
+        subscriptions[index] = subscriptions[index].selectingWindow(windowType)
         persist()
-        guard subscriptions[index].dataSource == .localAuto else { return }
+        let updated = subscriptions[index]
+        guard updated.dataSource == .localAuto else { return }
+        // Yalnızca gösterim tercihi değiştiyse sağlayıcıları yeniden sorgulama.
+        if updated.readStatus == .live, updated.displayWindow == windowType { return }
         Task { await syncLocalUsageAsync() }
     }
 
@@ -429,11 +422,6 @@ final class SubscriptionStore {
         persist()
     }
 
-    func refreshWidgets() {
-        lastRefreshedAt = Date()
-        onDidPersist()
-    }
-
     private func normalizeSortOrder() {
         for index in subscriptions.indices {
             subscriptions[index].sortOrder = index
@@ -441,9 +429,9 @@ final class SubscriptionStore {
     }
 
     private func persist() {
+        guard !loadFailed else { return }
         do {
             try repository.save(subscriptions)
-            lastRefreshedAt = Date()
             lastErrorMessage = nil
             onDidPersist()
         } catch {

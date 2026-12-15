@@ -6,8 +6,10 @@ struct ProviderSummaryRow: View {
     let subscription: AISubscription
     var iconSize: CGFloat = 28
     var now: Date = Date()
+    var isPreview = false
 
     var body: some View {
+        let usage = ProviderUsage(subscription, now: now)
         HStack(alignment: .center, spacing: 11) {
             ProviderIcon(subscription: subscription, size: iconSize)
 
@@ -19,26 +21,39 @@ struct ProviderSummaryRow: View {
 
                     Spacer(minLength: 6)
 
-                    Text(subscription.percentText)
+                    if let warning = usage.secondaryWarning {
+                        Label("\(warning.compactLabel) %\(warning.percentage)", systemImage: "exclamationmark.circle.fill")
+                            .labelStyle(CompactLabelStyle())
+                            .font(.caption.weight(.medium))
+                            .lineLimit(1)
+                            .foregroundStyle(.primary)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(UsageTone.color(for: warning.severity).opacity(0.17), in: Capsule())
+                    }
+
+                    Text(usage.percentText)
+                        .fixedSize()
                         .numericStyle(size: 13)
-                        .foregroundStyle(UsageTone.textStyle(for: subscription.severity))
+                        .foregroundStyle(UsageTone.textStyle(for: usage.primary?.severity ?? .normal))
                 }
 
-                UsageBar(ratio: subscription.usageRatio, height: 5)
+                UsageBar(ratio: usage.primary?.ratio ?? 0, height: 5)
+                    .accessibilityHidden(true)
 
                 HStack(spacing: 6) {
-                    Text(subscription.rowDetailLine(relativeTo: now))
+                    Text(isPreview && usage.primary == nil ? "Kaydedildiğinde okunacak" : usage.compactDetail)
                         .lineLimit(1)
                         .truncationMode(.tail)
 
                     Spacer(minLength: 6)
 
-                    if let phrase = subscription.resetPhrase(relativeTo: now) {
+                    if let reset = usage.primary?.resetsAt, let phrase = AISubscription.durationPhrase(until: reset, now: now) {
                         Label(phrase, systemImage: "arrow.clockwise")
                             .labelStyle(CompactLabelStyle())
                             .lineLimit(1)
                             .fixedSize()
-                            .help(subscription.resetSentence(relativeTo: now) ?? "")
+                            .help(reset.formatted(date: .abbreviated, time: .shortened))
                     }
                 }
                 .font(.system(size: 11))
@@ -46,36 +61,6 @@ struct ProviderSummaryRow: View {
             }
         }
         .accessibilityElement(children: .combine)
-    }
-}
-
-/// Alt kotaları küçük etiket, yüzde ve ince çubukla yan yana gösterir.
-struct MetricStrip: View {
-    let metrics: [DisplayMetric]
-    var barWidth: CGFloat = 56
-
-    var body: some View {
-        HStack(spacing: 18) {
-            ForEach(metrics) { metric in
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack(spacing: 4) {
-                        Text(metric.label)
-                            .foregroundStyle(metric.isPrimary ? .primary : .secondary)
-                            .fontWeight(metric.isPrimary ? .medium : .regular)
-                        Text(AISubscription.percentText(metric.percentage))
-                            .monospacedDigit()
-                            .foregroundStyle(UsageTone.textStyle(forRatio: metric.ratio))
-                            .fontWeight(.medium)
-                    }
-                    .font(.system(size: 11))
-                    .lineLimit(1)
-
-                    UsageBar(ratio: metric.ratio, height: 3)
-                        .frame(width: barWidth)
-                }
-                .accessibilityElement(children: .combine)
-            }
-        }
     }
 }
 

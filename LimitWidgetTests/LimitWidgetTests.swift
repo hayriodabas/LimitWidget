@@ -70,7 +70,7 @@ final class LimitWidgetTests: XCTestCase {
 
         XCTAssertNil(try repo.load())
 
-        let seeded = repo.loadOrSeed()
+        let seeded = try repo.loadOrSeed()
         XCTAssertEqual(seeded.count, 4)
         XCTAssertEqual(seeded.map(\.providerName), ["Claude Code", "Antigravity", "Codex", "OpenCode"])
         XCTAssertTrue(FileManager.default.fileExists(atPath: fileURL.path))
@@ -86,7 +86,7 @@ final class LimitWidgetTests: XCTestCase {
             )
         }
         try repo.save(legacySix)
-        let migrated = repo.loadOrSeed()
+        let migrated = try repo.loadOrSeed()
         XCTAssertEqual(migrated.count, 4)
         XCTAssertEqual(migrated.map(\.providerKey), ["claude_code", "antigravity", "codex", "opencode"])
         XCTAssertEqual(migrated.map(\.unitLabel), ["%", "%", "%", "%"])
@@ -117,7 +117,7 @@ final class LimitWidgetTests: XCTestCase {
             )
         ]
         try repo.save(heuristicFour)
-        let upgraded = repo.loadOrSeed()
+        let upgraded = try repo.loadOrSeed()
         XCTAssertEqual(upgraded[0].windowType, .weekly)
         XCTAssertEqual(upgraded[0].unitLabel, "%")
         XCTAssertEqual(upgraded[0].totalLimit, 100)
@@ -140,7 +140,7 @@ final class LimitWidgetTests: XCTestCase {
         ]
         try repo.save(custom)
 
-        let reloaded = repo.loadOrSeed()
+        let reloaded = try repo.loadOrSeed()
         XCTAssertEqual(reloaded.count, 1)
         XCTAssertEqual(reloaded.first?.providerName, "Test AI")
         XCTAssertEqual(reloaded.first?.usagePercentage, 70)
@@ -782,7 +782,7 @@ final class LimitWidgetTests: XCTestCase {
         XCTAssertTrue(unavailable.quotaPeriods(now: now).isEmpty)
         XCTAssertNil(unavailable.peakPeriod(now: now))
         XCTAssertEqual(UsageOverview.peak(in: [unavailable, codex], now: now)?.subscription.providerName, "Codex")
-        XCTAssertEqual(UsageOverview.headline(for: [unavailable], now: now), "Tüm kotalar rahat")
+        XCTAssertEqual(UsageOverview.headline(for: [unavailable], now: now), "Kotalar okunamadı")
     }
 
     func testAlertPlannerKeysPerPeriodAndDoesNotRepeat() throws {

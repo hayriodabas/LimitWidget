@@ -23,20 +23,24 @@ struct LimitTimelineProvider: TimelineProvider {
 
     nonisolated func getTimeline(in context: Context, completion: @escaping (Timeline<LimitWidgetEntry>) -> Void) {
         let now = Date()
-        let items = loadActiveSubscriptions(now: now)
-        // Geri sayımlar güncel kalsın diye önümüzdeki bir saat için 15 dakikalık girdiler üret.
-        let entries = (0..<4).map { step in
-            LimitWidgetEntry(date: now.addingTimeInterval(TimeInterval(step) * 900), subscriptions: items)
-        }
+        let items = loadActiveSubscriptions()
+        // Sabit aralıkların arasına bilinen kota yenilenmelerini de ekle.
         let nextRefresh = now.addingTimeInterval(3600)
+        var dates = Set((0..<4).map { now.addingTimeInterval(TimeInterval($0) * 900) })
+        for item in items {
+            for period in item.quotaPeriods(now: now) {
+                if let reset = period.resetsAt, reset > now, reset < nextRefresh { dates.insert(reset) }
+            }
+        }
+        let entries = dates.sorted().map { LimitWidgetEntry(date: $0, subscriptions: items) }
         completion(Timeline(entries: entries, policy: .after(nextRefresh)))
     }
 
-    nonisolated private func loadActiveSubscriptions(now: Date = Date()) -> [AISubscription] {
-        SubscriptionRepository()
-            .loadOrSeed(now: now)
-            .filter(\.isEnabled)
-            .sorted { $0.sortOrder < $1.sortOrder }
+    nonisolated private func loadActiveSubscriptions() -> [AISubscription] {
+        // Uzantı yalnızca okur. Erişim yoksa uygulamanın bıraktığı kopyayı kullan.
+        let mirror = SubscriptionRepository(fileURL: SubscriptionRepository.widgetContainerFileURL())
+        let items = (try? SubscriptionRepository().load()) ?? (try? mirror.load()) ?? []
+        return items.filter(\.isEnabled).sorted { $0.sortOrder < $1.sortOrder }
     }
 
     /// Widget galerisinde gösterilen örnek değerler.
@@ -49,6 +53,7 @@ struct LimitTimelineProvider: TimelineProvider {
         ]
         return AISubscription.makeDefaultSubscriptions(now: now).enumerated().map { index, item in
             var copy = item
+            copy.readStatus = .live
             copy.usedAmount = samples[index].0
             copy.subtitle = samples[index].1
             copy.resetsAt = now.addingTimeInterval(samples[index].2)
@@ -69,11 +74,11 @@ struct LimitDesktopWidgetEntryView: View {
             } else {
                 switch family {
                 case .systemSmall:
-                    SmallRingsLayout(items: Array(entry.subscriptions.prefix(4)))
+                    SmallRingsLayout(items: Array(entry.subscriptions.prefix(4)), now: entry.date)
                 case .systemLarge:
                     LargeListLayout(entry: entry)
                 default:
-                    MediumRingsLayout(items: Array(entry.subscriptions.prefix(4)))
+                    MediumRingsLayout(items: Array(entry.subscriptions.prefix(4)), now: entry.date)
                 }
             }
         }
@@ -101,12 +106,14 @@ struct LimitDesktopWidgetEntryView: View {
 /// Ortasında sağlayıcı işareti olan kullanım halkası.
 private struct ProviderRingCell: View {
     let subscription: AISubscription
+    let now: Date
     var lineWidth: CGFloat = 5.5
     var showsName: Bool = false
 
     var body: some View {
+        let usage = ProviderUsage(subscription, now: now)
         VStack(spacing: 5) {
-            UsageRing(ratio: subscription.usageRatio, lineWidth: lineWidth) {
+            UsageRing(ratio: usage.primary?.ratio ?? 0, lineWidth: lineWidth) {
                 GeometryReader { proxy in
                     ProviderMark(
                         key: subscription.effectiveProviderKey,
@@ -119,7 +126,7 @@ private struct ProviderRingCell: View {
             }
             .aspectRatio(1, contentMode: .fit)
 
-            Text(subscription.percentText)
+            Text(usage.percentText)
                 .numericStyle(size: 12.5)
                 .foregroundStyle(.primary)
 
@@ -132,7 +139,7 @@ private struct ProviderRingCell: View {
             }
         }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("\(subscription.providerName) \(subscription.percentText)")
+        .accessibilityLabel("\(subscription.providerName) \(usage.percentText)")
     }
 }
 
@@ -140,13 +147,14 @@ private struct ProviderRingCell: View {
 
 private struct SmallRingsLayout: View {
     let items: [AISubscription]
+    let now: Date
 
     var body: some View {
         if items.count == 1, let item = items.first {
             VStack(spacing: 8) {
-                ProviderRingCell(subscription: item, lineWidth: 9)
+                ProviderRingCell(subscription: item, now: now, lineWidth: 9)
                     .frame(maxHeight: .infinity)
-                Text(item.resetPhrase().map { "\($0) sonra yenilenir" } ?? item.providerName)
+                Text(item.freshnessNote(relativeTo: now) ?? item.resetSentence(relativeTo: now) ?? item.providerName)
                     .font(.system(size: 10.5))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -165,7 +173,7 @@ private struct SmallRingsLayout: View {
                 ]
                 LazyVGrid(columns: columns, spacing: rowSpacing) {
                     ForEach(items) { item in
-                        ProviderRingCell(subscription: item, lineWidth: 4.5)
+                        ProviderRingCell(subscription: item, now: now, lineWidth: 4.5)
                             .frame(width: ring)
                     }
                 }
@@ -179,11 +187,12 @@ private struct SmallRingsLayout: View {
 
 private struct MediumRingsLayout: View {
     let items: [AISubscription]
+    let now: Date
 
     var body: some View {
         HStack(alignment: .top, spacing: 14) {
             ForEach(items) { item in
-                ProviderRingCell(subscription: item, lineWidth: 6, showsName: true)
+                ProviderRingCell(subscription: item, now: now, lineWidth: 6, showsName: true)
                     .frame(maxWidth: 72)
             }
         }
@@ -214,7 +223,7 @@ private struct LargeListLayout: View {
             VStack(spacing: 0) {
                 ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
                     ProviderSummaryRow(subscription: item, iconSize: 30, now: entry.date)
-                        .padding(.vertical, 11)
+                        .padding(.vertical, items.count == 5 ? 5 : 10)
                     if index < items.count - 1 {
                         Divider()
                             .padding(.leading, 41)
@@ -237,7 +246,7 @@ struct LimitDesktopWidget: Widget {
             LimitDesktopWidgetEntryView(entry: entry)
         }
         .configurationDisplayName("Kotalar")
-        .description("Yapay zekâ aboneliklerinizin kalan kotasını bir bakışta görün.")
+        .description("Yapay zekâ aboneliklerinizin kota kullanımını bir bakışta görün.")
         .supportedFamilies([.systemSmall, .systemMedium, .systemLarge])
     }
 }

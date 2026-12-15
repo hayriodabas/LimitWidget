@@ -15,15 +15,21 @@ struct MenuBarPopoverView: View {
             VStack(spacing: 0) {
                 header(now: context.date)
 
-                if store.activeSubscriptions.isEmpty {
+                let items = store.activeSubscriptions
+                if items.isEmpty {
                     emptyState
                 } else {
-                    VStack(spacing: 2) {
-                        ForEach(store.activeSubscriptions) { subscription in
+                    let list = VStack(spacing: 2) {
+                        ForEach(items) { subscription in
                             row(for: subscription, now: context.date)
                         }
                     }
                     .padding(.horizontal, 8)
+                    ViewThatFits(in: .vertical) {
+                        list.fixedSize(horizontal: false, vertical: true)
+                        ScrollView { list }.frame(height: 420)
+                    }
+                    .frame(maxHeight: 420)
                 }
 
                 Divider()
@@ -33,7 +39,8 @@ struct MenuBarPopoverView: View {
                 footer
             }
         }
-        .frame(width: 340)
+        .frame(width: 368)
+        .background(.background.opacity(0.84))
         .fixedSize(horizontal: false, vertical: true)
         .preferredColorScheme(store.themeMode.preferredColorScheme)
         .onHover { hovering in
@@ -48,7 +55,7 @@ struct MenuBarPopoverView: View {
             VStack(alignment: .leading, spacing: 1) {
                 Text("LimitWidget")
                     .font(.system(size: 13, weight: .semibold))
-                Text(updatedText(now: now))
+                Text(store.statusText(now: now))
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
                     .contentTransition(.numericText())
@@ -74,20 +81,12 @@ struct MenuBarPopoverView: View {
             .buttonBorderShape(.circle)
             .disabled(store.isSyncing)
             .keyboardShortcut("r", modifiers: .command)
+            .accessibilityLabel("Kotaları yenile")
             .help("Kotaları şimdi yenile (⌘R)")
         }
         .padding(.horizontal, 16)
         .padding(.top, 14)
         .padding(.bottom, 10)
-    }
-
-    private func updatedText(now: Date) -> String {
-        if store.isSyncing { return "Kotalar okunuyor…" }
-        let seconds = now.timeIntervalSince(store.lastRefreshedAt)
-        if seconds < 60 { return "Az önce güncellendi" }
-        let minutes = Int(seconds / 60)
-        if minutes < 60 { return "\(minutes) dk önce güncellendi" }
-        return "\(store.lastRefreshedAt.formatted(date: .omitted, time: .shortened)) itibarıyla"
     }
 
     // MARK: Rows
@@ -114,14 +113,21 @@ struct MenuBarPopoverView: View {
         }
     }
 
+    private var emptyMessage: String {
+        if store.loadFailed { return "Listeyi yüklemek için yeniden deneyin." }
+        return store.subscriptions.isEmpty
+            ? "Ana pencereden bir sağlayıcı ekleyin."
+            : "Ana pencereden bir sağlayıcıyı görünür yapın."
+    }
+
     private var emptyState: some View {
         VStack(spacing: 8) {
             Image(systemName: "gauge.with.dots.needle.33percent")
                 .font(.system(size: 26, weight: .regular))
                 .foregroundStyle(.secondary)
-            Text("Takip edilen sağlayıcı yok")
+            Text(store.loadFailed ? "Sağlayıcı listesi okunamadı" : "Takip edilen sağlayıcı yok")
                 .font(.system(size: 13, weight: .semibold))
-            Text("Ana pencereden bir sağlayıcı ekleyin.")
+            Text(emptyMessage)
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
             Button("LimitWidget'ı Aç") {
@@ -164,6 +170,7 @@ struct MenuBarPopoverView: View {
         action: @escaping () -> Void
     ) -> some View {
         FooterButton(title: title, systemImage: systemImage, action: action)
+            .accessibilityLabel(help ?? title ?? "")
             .help(help ?? title ?? "")
     }
 }
