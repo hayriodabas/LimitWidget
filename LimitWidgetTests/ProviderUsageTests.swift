@@ -33,15 +33,45 @@ struct ProviderUsageTests {
                                   usedAmount: 0, totalLimit: 100, dataSource: .localAuto)
         let live = try #require(collector.applyAntigravityQuotaData(Data(data.utf8), to: item, now: now))
         let row = ProviderUsage(live, now: now)
-        #expect(row.periods.map(\.percentage) == [31, 6, 0, 50])
-        #expect(row.peak?.percentage == 50)
-        #expect(row.compactDetail == "Claude/GPT hft · %50 kaldı")
+        #expect(row.periods.map(\.percentage) == [31, 6])
+        #expect(row.peak?.percentage == 31)
+        #expect(row.compactDetail == "Gemini hft · %69 kaldı")
         #expect(live.tooltipLine(now: now) == """
-            Antigravity: %50 kullanıldı
+            Antigravity: %31 kullanıldı
             Gemini · haftalık %69 kaldı · 5 saat %94 kaldı
-            Claude/GPT · haftalık %50 kaldı · 5 saat %100 kaldı
             """)
         #expect(UsageAlertPlanner.plan([live], threshold: 90, notified: [], isEnabled: true, now: now).alerts.isEmpty)
+    }
+
+    @Test func oldAntigravityCacheCannotRaiseGeminiUsageOrTriggerAlerts() throws {
+        defer { try? FileManager.default.removeItem(at: home) }
+        var old = AISubscription(providerKey: "antigravity", providerName: "Antigravity",
+                                 usedAmount: 99, totalLimit: 100, dataSource: .localAuto)
+        let gemini = QuotaReading(label: "Gemini · 5 saat", usedPercent: 17, resetsAt: now + 3600, window: .fiveHour)
+        let other = QuotaReading(label: "Claude/GPT · haftalık", usedPercent: 99, resetsAt: now + 30, window: .weekly)
+        let snapshot = LiveQuotaSnapshot(readAt: now, readings: [other, gemini], note: nil, primaryRule: .maximum)
+        old = LocalUsageCollector.render(snapshot, onto: old, now: now, status: .live, measuredAt: now)
+        old.liveSnapshot = snapshot
+        old.lastLiveReadAt = now
+        try repository.save([old])
+        let loaded = try #require(repository.load()?.first)
+        #expect(loaded.usagePercentage == 17)
+        #expect(loaded.liveSnapshot?.readings == [gemini])
+        #expect(loaded.tooltipLine(now: now) == "Antigravity: %17 kullanıldı\nGemini · 5 saat %83 kaldı")
+        #expect(UsageOverview.nextReset(in: [loaded], now: now) == now + 3600)
+        #expect(QuotaSummary([ProviderUsage(loaded, now: now)]).average == 17)
+        #expect(UsageAlertPlanner.plan([loaded], threshold: 90, notified: [], isEnabled: true, now: now).alerts.isEmpty)
+        let stale = collector.collectUsage(for: loaded, now: now + 1)
+        #expect(stale.readStatus == .stale)
+        #expect(stale.quotaPeriods(now: now + 1).map(\.percentage) == [17])
+
+        old.liveSnapshot?.readings = [other]
+        old.displayedReadings = [other]
+        try repository.save([old])
+        let missing = try #require(repository.load()?.first)
+        #expect(missing.readStatus == .unavailable)
+        #expect(missing.liveSnapshot == nil)
+        #expect(missing.quotaPeriods(now: now).isEmpty)
     }
 
     @Test func antigravityDistinguishesExhaustedAndMissingPeriods() throws {

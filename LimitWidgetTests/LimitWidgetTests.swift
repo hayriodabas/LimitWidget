@@ -187,7 +187,7 @@ final class LimitWidgetTests: XCTestCase {
         XCTAssertEqual(collected.resetsAt?.timeIntervalSince1970 ?? 0, now.addingTimeInterval(4 * 3600).timeIntervalSince1970, accuracy: 1.0)
     }
 
-    func testAntigravityLocalUsageCollection() throws {
+    func testAntigravityDoesNotCountUnattributedLocalTurns() throws {
         let home = makeTempDir()
         defer { try? FileManager.default.removeItem(at: home) }
 
@@ -222,9 +222,8 @@ final class LimitWidgetTests: XCTestCase {
         )
 
         let collected = collector.collectUsage(for: base, now: now)
-        XCTAssertEqual(collected.usedAmount, 2, accuracy: 0.001)
-        XCTAssertTrue(collected.subtitle.contains("2 adım"))
-        XCTAssertEqual(collected.resetsAt?.timeIntervalSince1970 ?? 0, now.addingTimeInterval(4.5 * 3600).timeIntervalSince1970, accuracy: 1.0)
+        XCTAssertEqual(collected.readStatus, .unavailable)
+        XCTAssertTrue(collected.quotaPeriods(now: now).isEmpty)
     }
 
     func testCodexLocalUsageCollection() throws {
@@ -496,10 +495,11 @@ final class LimitWidgetTests: XCTestCase {
         XCTAssertEqual(updated?.usedAmount ?? -1, 10.49, accuracy: 0.01)
         XCTAssertEqual(updated?.totalLimit ?? -1, 100.0, accuracy: 0.001)
         let periods = updated?.quotaPeriods(now: now) ?? []
-        XCTAssertEqual(periods.map(\.shortLabel), ["Gemini haftalık", "Gemini 5 saat", "Claude/GPT haftalık", "Claude/GPT 5 saat"])
-        XCTAssertEqual(periods.map(\.percentage), [6, 10, 0, 0])
-        XCTAssertEqual(Set(periods.map(\.keyComponent)).count, 4)
-        XCTAssertNil(periods.last?.resetsAt)
+        XCTAssertEqual(periods.map(\.shortLabel), ["Gemini haftalık", "Gemini 5 saat"])
+        XCTAssertEqual(periods.map(\.percentage), [6, 10])
+        XCTAssertEqual(Set(periods.map(\.keyComponent)).count, 2)
+        XCTAssertNotNil(periods.last?.resetsAt)
+        XCTAssertEqual(updated?.liveSnapshot?.readings.count, 2)
         XCTAssertEqual(updated.map { ProviderUsage($0, now: now).compactDetail }, "Gemini 5sa · %90 kaldı")
         XCTAssertNotNil(updated?.resetsAt)
     }
@@ -739,20 +739,20 @@ final class LimitWidgetTests: XCTestCase {
         XCTAssertEqual(UsageOverview.detail(peak: claudePeak, now: now), "En yüksek kullanım Claude Code Fable kotasında. 2 sa sonra yenilenir.")
         XCTAssertEqual(UsageOverview.headline(for: [claude], now: now), "Claude Code kotası dolmak üzere")
 
-        // Antigravity grubu (haftalık Claude/GPT).
-        let claudeReset = now.addingTimeInterval(5 * 86400)
+        // Antigravity grubu (haftalık Gemini).
+        let weeklyReset = now.addingTimeInterval(5 * 86400)
         let agyPayload = """
         {"status":"SUCCESS","command":{"name":"usage","data":{"groups":[
-          {"name":"Claude and GPT models","buckets":[{"window":"weekly","remaining_fraction":0.4224696,"reset_time":"\(isoString(claudeReset))"}]},
-          {"name":"Gemini Models","buckets":[{"window":"5h","remaining_fraction":1,"reset_time":"\(isoString(now.addingTimeInterval(5 * 3600)))"}]}
+          {"name":"Gemini Models","buckets":[{"window":"weekly","remaining_fraction":0.4224696,"reset_time":"\(isoString(weeklyReset))"},
+            {"window":"5h","remaining_fraction":1,"reset_time":"\(isoString(now.addingTimeInterval(5 * 3600)))"}]}
         ]}}}
         """
         let agy = try XCTUnwrap(collector.applyAntigravityQuotaData(Data(agyPayload.utf8), to: percentCard(key: .antigravity, name: "Antigravity", window: .fiveHour), now: now))
         let agyPeak = try XCTUnwrap(UsageOverview.peak(in: [agy], now: now))
-        XCTAssertEqual(UsageOverview.detail(peak: agyPeak, now: now), "En yüksek kullanım Antigravity Claude/GPT haftalık kotasında. 5 g sonra yenilenir.")
+        XCTAssertEqual(UsageOverview.detail(peak: agyPeak, now: now), "En yüksek kullanım Antigravity Gemini haftalık kotasında. 5 g sonra yenilenir.")
         XCTAssertEqual(UsageOverview.headline(for: [agy], now: now), "Tüm kotalar rahat")
         // Dar satırda en dolu ölçüm önce ve kısa etiketle.
-        XCTAssertEqual(agy.compactMetricsSummary, "Claude/GPT hft %58 · Gemini 5sa %0")
+        XCTAssertEqual(agy.compactMetricsSummary, "Gemini hft %58 · Gemini 5sa %0")
 
         // Yenilenme bilinmiyorsa cümle eklenmez.
         let manual = AISubscription(providerName: "Özel", windowType: .monthly, usedAmount: 50, totalLimit: 100)
@@ -1042,30 +1042,30 @@ final class LimitWidgetTests: XCTestCase {
 
     func testAntigravityUsesReportedWindowEvenWhenWeeklyResetIsNear() throws {
         let now = Date(timeIntervalSince1970: 1_794_600_000)
-        let claudeReset = now.addingTimeInterval(45 * 60)
+        let weeklyReset = now.addingTimeInterval(45 * 60)
         let geminiReset = now.addingTimeInterval(5 * 3600)
         let collector = LocalUsageCollector(homeDirectoryURL: makeTempDir(), allowLiveProbes: false)
 
         let payload = """
         {"status":"SUCCESS","command":{"name":"usage","data":{"groups":[
-          {"name":"Gemini Models","buckets":[{"window":"5h","remaining_fraction":1,"reset_time":"\(isoString(geminiReset))"}]},
-          {"name":"Claude and GPT models","buckets":[{"window":"weekly","remaining_fraction":0.4224696,"reset_time":"\(isoString(claudeReset))"}]}
+          {"name":"Gemini Models","buckets":[{"window":"5h","remaining_fraction":1,"reset_time":"\(isoString(geminiReset))"},
+            {"window":"weekly","remaining_fraction":0.4224696,"reset_time":"\(isoString(weeklyReset))"}]}
         ]}}}
         """
         let card = percentCard(key: .antigravity, name: "Antigravity 5sa", window: .fiveHour)
         let updated = try XCTUnwrap(collector.applyAntigravityQuotaData(Data(payload.utf8), to: card, now: now))
         XCTAssertEqual(updated.usedAmount, 57.75, accuracy: 0.01)
-        XCTAssertEqual(updated.subtitle, "Gemini · 5 saat: %0 • Claude/GPT · haftalık: %58")
-        XCTAssertEqual(try XCTUnwrap(updated.resetsAt).timeIntervalSince1970, claudeReset.timeIntervalSince1970, accuracy: 1.0)
+        XCTAssertEqual(updated.subtitle, "Gemini · 5 saat: %0 • Gemini · haftalık: %58")
+        XCTAssertEqual(try XCTUnwrap(updated.resetsAt).timeIntervalSince1970, weeklyReset.timeIntervalSince1970, accuracy: 1.0)
 
-        // Ana değer haftalık Claude/GPT kotasından geliyor: etiket kayıtlı 5 saatlik döneme değil okunan pencereye dayanır.
+        // Ana değer haftalık Gemini kotasından geliyor: etiket kayıtlı 5 saatlik döneme değil okunan pencereye dayanır.
         XCTAssertEqual(updated.windowType, .fiveHour)
         XCTAssertEqual(updated.displayWindow, .weekly)
         XCTAssertEqual(updated.quotaKindLabel, "Haftalık kota")
         XCTAssertTrue(updated.secondaryLine.hasPrefix("Haftalık kota"), updated.secondaryLine)
-        XCTAssertEqual(updated.subQuotaMetrics.map(\.label), ["Gemini · 5 saat", "Claude/GPT · haftalık"])
+        XCTAssertEqual(updated.subQuotaMetrics.map(\.label), ["Gemini · 5 saat", "Gemini · haftalık"])
         XCTAssertEqual(updated.subQuotaMetrics.map(\.percentage), [0, 58])
-        XCTAssertEqual(updated.metricsSummary, "Gemini · 5 saat %0 · Claude/GPT · haftalık %58")
+        XCTAssertEqual(updated.metricsSummary, "Gemini · 5 saat %0 · Gemini · haftalık %58")
 
         // JSON'a yazılıp okununca pencere korunur.
         let encoder = JSONEncoder()
@@ -1123,6 +1123,7 @@ final class LimitWidgetTests: XCTestCase {
         for invalid in [
             payload.replacingOccurrences(of: "SUCCESS", with: "ERROR"),
             payload.replacingOccurrences(of: "usage", with: "models"),
+            payload.replacingOccurrences(of: "Gemini Models", with: "Claude and GPT models"),
             payload.replacingOccurrences(of: "5h", with: "unknown"),
             payload.replacingOccurrences(of: "0.4", with: "-0.4"),
             payload.replacingOccurrences(of: "0.4", with: "1.2"),

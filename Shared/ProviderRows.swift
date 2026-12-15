@@ -42,46 +42,36 @@ struct ProviderSummaryRow: View {
                 UsageBar(ratio: usage.primary?.ratio ?? 0, height: 5)
                     .accessibilityHidden(true)
 
-                HStack(spacing: 6) {
-                    Text(isPreview && usage.primary == nil ? "Kaydedildiğinde okunacak" : usage.compactDetail)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-
-                    Spacer(minLength: 6)
-
-                    if let reset = usage.primary?.resetsAt, let phrase = AISubscription.durationPhrase(until: reset, now: now) {
-                        Label(phrase, systemImage: "arrow.clockwise")
-                            .labelStyle(CompactLabelStyle())
-                            .lineLimit(1)
-                            .fixedSize()
-                            .help(reset.formatted(date: .abbreviated, time: .shortened))
-                    }
-                }
-                .font(.system(size: 11))
-                .foregroundStyle(.secondary)
-
                 if expandModelQuotas && usage.showsRemaining {
-                    Grid(horizontalSpacing: 12, verticalSpacing: 3) {
-                        GridRow {
-                            Text("Kalan kota").frame(maxWidth: .infinity, alignment: .leading)
-                            Text("Haftalık")
-                            Text("5 saat")
-                        }
-                        .foregroundStyle(.secondary)
-                        ForEach(usage.modelQuotas) { model in
-                            GridRow {
-                                Text(model.name).gridColumnAlignment(.leading)
-                                Text(model.weekly?.remainingText ?? "—")
-                                Text(model.fiveHour?.remainingText ?? "—")
-                            }
-                        }
+                    if let freshness = usage.freshness {
+                        Text(freshness).font(.caption).foregroundStyle(.secondary)
                     }
-                    .font(.system(size: 11.5).monospacedDigit())
-                    .padding(.top, 3)
+                    ForEach(usage.periods.sorted { $0.ratio > $1.ratio }, id: \.keyComponent) { period in
+                        detailRow("\(period.shortLabel) · \(period.remainingText) kaldı", reset: period.resetsAt)
+                    }
+                } else {
+                    detailRow(isPreview && usage.primary == nil ? "Kaydedildiğinde okunacak" : usage.compactDetail,
+                              reset: usage.primary?.resetsAt)
                 }
             }
         }
         .accessibilityElement(children: .combine)
+    }
+
+    private func detailRow(_ text: String, reset: Date?) -> some View {
+        HStack(spacing: 6) {
+            Text(text).lineLimit(1)
+            Spacer(minLength: 6)
+            if let reset, let phrase = AISubscription.durationPhrase(until: reset, now: now) {
+                Label(phrase, systemImage: "arrow.clockwise")
+                    .labelStyle(CompactLabelStyle())
+                    .lineLimit(1)
+                    .fixedSize()
+                    .help(reset.formatted(date: .abbreviated, time: .shortened))
+            }
+        }
+        .font(.system(size: 11))
+        .foregroundStyle(.secondary)
     }
 }
 

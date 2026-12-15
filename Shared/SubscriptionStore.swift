@@ -46,7 +46,7 @@ struct SubscriptionRepository: Sendable {
         guard Set(items.map(\.id)).count == items.count else {
             throw CocoaError(.fileReadCorruptFile)
         }
-        return items
+        return items.map(LocalUsageCollector.migrateAntigravityCache)
     }
 
     /// Yalnızca eksik dosya veya tanınan eski şablon ilk kurulumu tetikler.

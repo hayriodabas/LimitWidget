@@ -13,7 +13,7 @@ macOS için menü çubuğunda yaşayan yapay zekâ kota izleyicisi. **Claude Cod
 
 - **Menü çubuğu** en yüksek kullanımı halka ve yüzdeyle gösterir. Simgeye tıklayarak veya ayarlardan etkinleştirdiyseniz üzerine gelerek paneli açın. Sağ tık menüsünde yenileme, ayarlar ve çıkış yer alır.
 - **Ana pencere** en yüksek kullanımın hangi döneme ait olduğunu, kalan yüzdeyi ve sıradaki yenilenmeyi gösterir. Uzun listeler kaydırılabilir ve pencere yeniden boyutlandırılabilir. Araç çubuğundan kotaları yenileyin (⌘R), sağlayıcı ekleyin (⌘N) veya ayarları açın (⌘,).
-- **Dönem seçimi** için desteklenen sağlayıcılarda ilgili çubuğa tıklayın. Raptiye simgesi menü panelinde ve widget’ta gösterilen ana dönemi belirtir. Antigravity için en dolu model grubu otomatik seçilir.
+- **Dönem seçimi** için desteklenen sağlayıcılarda ilgili çubuğa tıklayın. Raptiye simgesi menü panelinde ve widget’ta gösterilen ana dönemi belirtir. Antigravity için Gemini’nin en dolu dönemi otomatik seçilir.
 - **Filtreler ve sıralama** ile kullanım oranı en az %70 olan veya güncel verisi bulunmayan sağlayıcıları ayırın. Listeyi en yüksek kullanıma ya da en yakın yenilenmeye göre sıralayın. Elle taşımak için “Tümü” ve “Kendi sıram” seçeneklerini kullanın.
 - **Satır menüsü** düzenleme, ana dönem seçimi, menü çubuğunda ve widget’ta gizleme, taşıma ve onaylı silme işlemlerini içerir.
 - **Masaüstü widget’ı** küçük ve orta boyda halkalar, büyük boyda sağlayıcı listesi gösterir. Tek renkli görünümü destekler.
@@ -22,7 +22,7 @@ macOS için menü çubuğunda yaşayan yapay zekâ kota izleyicisi. **Claude Cod
 ## Kota kaynakları
 
 - **Claude Code** için `claude` CLI üzerinden `get_usage` sorgulanır. Beş saatlik, haftalık ve model bazlı kotalar okunur. Otomatik sorgular arasında en az 110 saniye vardır. Elle yenileme bu süreyi beklemez. Geçerli olduğunda `plan-usage-history.json` yedek olarak kullanılır.
-- **Antigravity** için bu Mac’te oturum açılmış Antigravity CLI gerekir. LimitWidget `agy usage --json` komutuyla Gemini ve Claude/GPT gruplarının beş saatlik ve haftalık kotalarını okur. Menü panelindeki **Kalan kota** tablosu Antigravity’nin “Limit Remaining” değerlerini gösterir. Ana pencerede her dönemin kullanılan ve kalan yüzdeleri birlikte görünür. Örneğin %69 kaldığında çubuk %31 doludur. Halkalar ve uyarılar en yüksek kullanımı esas alır. Oturum açma ve hesap seçimi `agy` tarafından yönetilir.
+- **Antigravity** için bu Mac’te oturum açılmış Antigravity CLI gerekir. LimitWidget `agy usage --json` komutuyla yalnızca Gemini’nin beş saatlik ve haftalık kotalarını izler. Claude/GPT kotası özetlere, yenilenme sürelerine ve uyarılara dahil edilmez. Menü panelinde iki dönemin kalan yüzdeleri ve bilinen yenilenme süreleri ayrı gösterilir. Ana pencerede her dönemin kullanılan ve kalan yüzdeleri birlikte görünür. Örneğin %69 kaldığında çubuk %31 doludur. Halkalar ve uyarılar en yüksek kullanımı esas alır. Oturum açma ve hesap seçimi `agy` tarafından yönetilir.
 - **Codex** için `codex app-server` üzerinden `account/rateLimits/read` çağrılır. Dönemler bildirilen süreye göre eşleştirilir. Örneğin 300 dakika beş saatlik, 10080 dakika haftalık kotadır. Son canlı okumadan daha yeni bir yerel oturum kaydı yedek olarak kullanılabilir.
 - **OpenCode** için yerel oturumla `opencode.ai/zen/go/v1/usage` sorgulanır. Beş saatlik, haftalık ve aylık dönemlerin oranları ve bilinen yenilenme zamanları ayrı tutulur. Yüzdelik kota okunamadığında yerel oturum maliyetinden oran türetilmez.
 

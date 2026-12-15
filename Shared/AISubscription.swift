@@ -174,7 +174,7 @@ struct LiveQuotaSnapshot: Codable, Equatable, Sendable {
     enum PrimaryRule: String, Codable, Sendable {
         /// Ana değer, aboneliğin seçili dönemiyle eşleşen penceredir.
         case matchWindow
-        /// Ana değer, en dolu okumadır (Antigravity model grupları).
+        /// Ana değer, en dolu okumadır (Gemini dönemleri).
         case maximum
     }
 
@@ -209,7 +209,7 @@ struct AISubscription: Identifiable, Codable, Equatable, Sendable {
     var valueMeasuredAt: Date?
     /// Son başarılı canlı okumanın tüm pencereleri; canlı okuma başarısız olursa buradan gösterilir.
     var liveSnapshot: LiveQuotaSnapshot?
-    /// Ana değerin okunduğu gerçek pencere (ör. Antigravity'de haftalık Claude/GPT kotası);
+    /// Ana değerin okunduğu gerçek pencere (ör. Antigravity'de haftalık Gemini kotası);
     /// nil ise seçili `windowType` geçerlidir.
     var displayWindow: SubscriptionWindowType?
     /// Şu an gösterilen dönemlerin değeri ve yenilenmesi (ana dönem işaretli); nil ise alt başlıktan çıkarılır.
@@ -440,7 +440,7 @@ extension AISubscription {
                 id: UUID(uuidString: "11111111-1111-1111-1111-111111111102")!,
                 providerKey: LocalProviderKey.antigravity.rawValue,
                 providerName: "Antigravity",
-                subtitle: "Gemini & Claude/GPT Kota",
+                subtitle: "Gemini",
                 iconName: "atom",
                 windowType: .fiveHour,
                 usedAmount: 0,
@@ -654,7 +654,7 @@ extension AISubscription {
 
 /// Bir sağlayıcının okunan tek bir dönemi: 5 saat, haftalık, aylık ya da model/model grubu kotası.
 struct QuotaPeriod: Equatable, Sendable {
-    /// Model veya grup adı ("Fable", "Claude/GPT"); saf zaman pencerelerinde nil.
+    /// Model veya grup adı ("Fable", "Gemini"); saf zaman pencerelerinde nil.
     let name: String?
     let window: SubscriptionWindowType?
     /// Kullanılan yüzde (0-100, yuvarlanmamış).
@@ -680,7 +680,7 @@ struct QuotaPeriod: Equatable, Sendable {
         }
     }
 
-    /// Kısa etiket: "5 saat", "Haftalık", "Fable", "Claude/GPT haftalık".
+    /// Kısa etiket: "5 saat", "Haftalık", "Fable", "Gemini haftalık".
     var shortLabel: String {
         switch (name, window) {
         case let (name?, window?): return "\(name) \(QuotaPeriod.noun(window))"
@@ -690,7 +690,7 @@ struct QuotaPeriod: Equatable, Sendable {
         }
     }
 
-    /// Cümle içi niteleme ("… <phrase> kotasında"): "5 saatlik", "Fable", "Claude/GPT haftalık".
+    /// Cümle içi niteleme ("… <phrase> kotasında"): "5 saatlik", "Fable", "Gemini haftalık".
     var phrase: String {
         switch (name, window) {
         case let (name?, window?): return "\(name) \(QuotaPeriod.adjective(window))"
@@ -817,7 +817,7 @@ extension AISubscription {
         var line = "\(providerName): \(usage.summaryText)"
         if usage.showsRemaining {
             if let freshness = usage.freshness { line += " · \(freshness)" }
-            return ([line] + usage.modelQuotas.map(\.detail)).joined(separator: "\n")
+            return line + "\n" + usage.geminiDetail
         }
         if let peak = usage.peak, peak.percentage > (usage.primary?.percentage ?? 0) {
             line += " · \(peak.shortLabel) %\(peak.percentage)"

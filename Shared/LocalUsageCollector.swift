@@ -174,6 +174,10 @@ struct LocalUsageCollector: Sendable {
         }
 
         ProbeLog.fallback(providerKey, kind: "okunamadı")
+        return Self.unavailable(subscription, now: now)
+    }
+
+    private static func unavailable(_ subscription: AISubscription, now: Date) -> AISubscription {
         var unavailable = subscription
         unavailable.usedAmount = 0
         unavailable.totalLimit = 100
@@ -608,6 +612,32 @@ struct LocalUsageCollector: Sendable {
 
     // MARK: - Antigravity
 
+    /// Eski kayıtlar birden çok modelin en yüksek kullanımını saklıyordu.
+    /// İlk canlı sorgudan önce de uygulama ve widget aynı Gemini dönemlerini kullanmalı.
+    static func migrateAntigravityCache(_ item: AISubscription) -> AISubscription {
+        guard item.dataSource == .localAuto,
+              item.effectiveProviderKey == LocalProviderKey.antigravity.rawValue else { return item }
+
+        let readings = item.liveSnapshot?.readings ?? item.displayedReadings ?? []
+        let gemini = readings.filter { $0.label == "Gemini" || $0.label.hasPrefix("Gemini · ") }
+        guard !gemini.isEmpty else {
+            var missing = unavailable(item, now: item.lastUpdated)
+            missing.liveSnapshot = nil
+            missing.lastLiveReadAt = nil
+            missing.displayWindow = nil
+            missing.subtitle = "Gemini"
+            return missing
+        }
+
+        let measured = item.valueMeasuredAt ?? item.liveSnapshot?.readAt ?? item.lastUpdated
+        let snapshot = LiveQuotaSnapshot(readAt: item.liveSnapshot?.readAt ?? measured,
+                                         readings: gemini, note: nil, primaryRule: .maximum)
+        var updated = render(snapshot, onto: item, now: item.lastUpdated,
+                             status: item.readStatus ?? .stale, measuredAt: measured)
+        if item.liveSnapshot != nil { updated.liveSnapshot = snapshot }
+        return updated
+    }
+
     private func collectAntigravityUsage(_ subscription: AISubscription, now: Date, force: Bool) -> AISubscription {
         collectWithLiveSnapshot(
             subscription,
@@ -616,8 +646,7 @@ struct LocalUsageCollector: Sendable {
             force: force,
             probe: fetchAntigravityLiveQuotaData,
             parse: parseAntigravityQuota,
-            fallback: { _, _ in nil },
-            legacyFallback: collectAntigravityLocalFallback
+            fallback: { _, _ in nil }
         )
     }
 
@@ -673,14 +702,7 @@ struct LocalUsageCollector: Sendable {
             let name = group.name.lowercased()
             for bucket in group.buckets {
                 guard let remaining = bucket.remainingFraction, (0...1).contains(remaining) else { continue }
-                let model: String
-                if bucket.id?.hasPrefix("gemini-") == true || name.contains("gemini") {
-                    model = "Gemini"
-                } else if bucket.id?.hasPrefix("3p-") == true || name.contains("claude") || name.contains("gpt") {
-                    model = "Claude/GPT"
-                } else {
-                    continue
-                }
+                guard bucket.id?.hasPrefix("gemini-") ?? name.contains("gemini") else { continue }
 
                 // Haftalık kotanın bitmesine beş saat kalmış olsa bile dönem haftalıktır.
                 let window: SubscriptionWindowType
@@ -690,7 +712,7 @@ struct LocalUsageCollector: Sendable {
                 default: continue
                 }
                 let reset = bucket.resetTime.flatMap { parseISODate($0, fractional: fractional, basic: basic) }
-                let label = "\(model) · \(QuotaPeriod.noun(window))"
+                let label = "Gemini · \(QuotaPeriod.noun(window))"
                 readings.append(QuotaReading(label: label, usedPercent: (1 - remaining) * 100,
                                              resetsAt: reset, window: window))
             }
@@ -720,59 +742,6 @@ struct LocalUsageCollector: Sendable {
             return .failed(result.failure ?? "agy usage başarısız")
         }
         return .success(data)
-    }
-
-    private func collectAntigravityLocalFallback(_ subscription: AISubscription, now: Date) -> AISubscription {
-        let brainDir = homeDirectoryURL
-            .appendingPathComponent(".gemini", isDirectory: true)
-            .appendingPathComponent("antigravity", isDirectory: true)
-            .appendingPathComponent("brain", isDirectory: true)
-
-        guard FileManager.default.fileExists(atPath: brainDir.path) else {
-            return subscription
-        }
-
-        let windowSeconds = subscription.windowType.windowSeconds
-        let cutoff = now.addingTimeInterval(-windowSeconds)
-        let files = antigravityTranscriptFiles(in: brainDir, modifiedAfter: cutoff)
-
-        let isoWithFractional = makeISOFormatter(fractionalSeconds: true)
-        let isoBasic = makeISOFormatter(fractionalSeconds: false)
-
-        var turns = 0
-        var earliestInWindow: Date?
-
-        for file in files {
-            enumerateMatchingLines(in: file, containing: "PLANNER_RESPONSE") { line in
-                guard let obj = parseJSONDictionary(line),
-                      (obj["type"] as? String) == "PLANNER_RESPONSE",
-                      let createdString = obj["created_at"] as? String,
-                      let date = parseISODate(createdString, fractional: isoWithFractional, basic: isoBasic),
-                      date >= cutoff,
-                      date <= now.addingTimeInterval(60) else {
-                    return
-                }
-
-                turns += 1
-                if let currentEarliest = earliestInWindow {
-                    if date < currentEarliest { earliestInWindow = date }
-                } else {
-                    earliestInWindow = date
-                }
-            }
-        }
-
-        var updated = subscription
-        if subscription.unitLabel == "%" {
-            updated.usedAmount = roundTwoDecimals(min(Double(turns) / 200.0 * 100.0, 100.0))
-        } else {
-            updated.usedAmount = Double(turns)
-        }
-        updated.subtitle = "Yerel ajan kaydı • \(turns) adım (\(subscription.windowType.shortLabel))"
-        updated.resetsAt = earliestInWindow?.addingTimeInterval(windowSeconds)
-        updated.resetDescription = turns == 0 ? "Pencerede kullanım yok" : nil
-        updated.lastUpdated = now
-        return updated
     }
 
     // MARK: - Codex
@@ -1388,29 +1357,6 @@ struct LocalUsageCollector: Sendable {
             let modified = values.contentModificationDate ?? .distantPast
             if modified >= cutoff {
                 results.append(fileURL)
-            }
-        }
-        return results
-    }
-
-    private func antigravityTranscriptFiles(in brainDir: URL, modifiedAfter cutoff: Date) -> [URL] {
-        guard let convDirs = try? FileManager.default.contentsOfDirectory(
-            at: brainDir,
-            includingPropertiesForKeys: [.isDirectoryKey],
-            options: [.skipsHiddenFiles]
-        ) else {
-            return []
-        }
-
-        var results: [URL] = []
-        for convDir in convDirs {
-            let transcriptURL = convDir
-                .appendingPathComponent(".system_generated", isDirectory: true)
-                .appendingPathComponent("logs", isDirectory: true)
-                .appendingPathComponent("transcript.jsonl")
-            guard FileManager.default.fileExists(atPath: transcriptURL.path) else { continue }
-            if fileModificationDate(transcriptURL) >= cutoff {
-                results.append(transcriptURL)
             }
         }
         return results

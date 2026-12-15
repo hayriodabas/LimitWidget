@@ -16,7 +16,7 @@ struct SubscriptionEditorSheet: View {
 
     private static let autoTemplates: [QuickTemplate] = [
         QuickTemplate(id: "claude_code", key: .claudeCode, name: "Claude Code", subtitle: "", icon: "sparkles", window: .weekly, detail: "Anthropic · 5 saatlik ve haftalık kota"),
-        QuickTemplate(id: "antigravity", key: .antigravity, name: "Antigravity", subtitle: "", icon: "atom", window: .fiveHour, detail: "Antigravity CLI (agy) · Gemini ve Claude/GPT"),
+        QuickTemplate(id: "antigravity", key: .antigravity, name: "Antigravity", subtitle: "", icon: "atom", window: .fiveHour, detail: "Antigravity CLI (agy) · Gemini"),
         QuickTemplate(id: "codex", key: .codex, name: "Codex", subtitle: "", icon: "terminal", window: .weekly, detail: "OpenAI · 5 saatlik ve haftalık kota"),
         QuickTemplate(id: "opencode", key: .opencode, name: "OpenCode", subtitle: "", icon: "chevron.left.forwardslash.chevron.right", window: .monthly, detail: "OpenCode Go · 5 saatlik, haftalık ve aylık")
     ]

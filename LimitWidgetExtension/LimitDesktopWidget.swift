@@ -47,11 +47,18 @@ struct LimitTimelineProvider: TimelineProvider {
     nonisolated static func sampleSubscriptions(now: Date = Date()) -> [AISubscription] {
         let samples: [(Double, String, TimeInterval)] = [
             (53, "5sa: %12 • Haftalık: %53", 2 * 86_400 + 4 * 3600),
-            (34, "Gemini: %34 • Claude/GPT: %18", 3 * 3600 + 20 * 60),
+            (34, "Gemini", 3 * 3600 + 20 * 60),
             (86, "5sa: %41 • Haftalık: %86 (Plus)", 26 * 3600),
             (22, "5sa: %3 • Hft: %9 • Ay: %22", 12 * 86_400)
         ]
         return AISubscription.makeDefaultSubscriptions(now: now).enumerated().map { index, item in
+            if item.effectiveProviderKey == LocalProviderKey.antigravity.rawValue {
+                let snapshot = LiveQuotaSnapshot(readAt: now, readings: [
+                    QuotaReading(label: "Gemini · 5 saat", usedPercent: samples[index].0, resetsAt: now + samples[index].2, window: .fiveHour),
+                    QuotaReading(label: "Gemini · haftalık", usedPercent: 18, resetsAt: now + 3 * 86400, window: .weekly)
+                ], note: nil, primaryRule: .maximum)
+                return LocalUsageCollector.render(snapshot, onto: item, now: now, status: .live, measuredAt: now)
+            }
             var copy = item
             copy.readStatus = .live
             copy.usedAmount = samples[index].0

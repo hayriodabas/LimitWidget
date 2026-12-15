@@ -14,35 +14,16 @@ struct ProviderUsage: Identifiable {
     var showsRemaining: Bool {
         subscription.dataSource == .localAuto &&
         subscription.effectiveProviderKey == LocalProviderKey.antigravity.rawValue &&
-        primary?.name != nil
+        primary?.name == "Gemini"
     }
     var summaryText: String { showsRemaining ? "\(percentText) kullanıldı" : percentText }
 
-    struct ModelQuota: Identifiable {
-        let name: String
-        let weekly: QuotaPeriod?
-        let fiveHour: QuotaPeriod?
-        var id: String { name }
-
-        var detail: String {
-            let values = [weekly, fiveHour].compactMap { period -> String? in
-                guard let period, let window = period.window else { return nil }
-                return "\(QuotaPeriod.noun(window)) \(period.remainingText) kaldı"
-            }
-            return ([name] + values).joined(separator: " · ")
+    var geminiDetail: String {
+        let values = [SubscriptionWindowType.weekly, .fiveHour].compactMap { window -> String? in
+            guard let period = periods.first(where: { $0.window == window }) else { return nil }
+            return "\(QuotaPeriod.noun(window)) \(period.remainingText) kaldı"
         }
-    }
-
-    // CLI sıralaması değişebilir. Eksik dönem boş kalır.
-    var modelQuotas: [ModelQuota] {
-        guard showsRemaining else { return [] }
-        var seen = Set<String>()
-        return periods.compactMap { period in
-            guard let name = period.name, seen.insert(name).inserted else { return nil }
-            return ModelQuota(name: name,
-                              weekly: periods.first { $0.name == name && $0.window == .weekly },
-                              fiveHour: periods.first { $0.name == name && $0.window == .fiveHour })
-        }
+        return (["Gemini"] + values).joined(separator: " · ")
     }
 
     init(_ item: AISubscription, now: Date) {
